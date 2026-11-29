@@ -60,12 +60,73 @@ _TRANSIENT_TRANSPORT_MARKERS = (
     "broken pipe",
     "connection aborted",
     "timeout sau",
+    "timed out",
+    "connectionerror",
+    "chunkedencodingerror",
+    "remotedisconnected",
+    "eof occurred in violation of protocol",
+    "sslerror",
+    "websocket",
+    "temporary failure in name resolution",
+    "kernel startup timeout",
+    "failed to connect",
+    "500 server error",
+    "500 internal server error",
+    "502 bad gateway",
+    "503 service unavailable",
+    "504 gateway timeout",
+    "502 client error",
+    "503 client error",
+    "504 client error",
 )
 _AUTODUB_LAUNCH_MARKER = "AUTODUB_LAUNCH_JSON:"
 _AUTODUB_POLL_MARKER = "AUTODUB_POLL_JSON:"
+_AUTODUB_DL_SPLIT_MARKER = "AUTODUB_DL_SPLIT_JSON:"
 _UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+_DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 _UPLOAD_BODY_REJECTED = re.compile(r"\b(?:400 Client Error|413 Client Error|413 (?:Payload|Content) Too Large)\b", re.I)
+_DOWNLOAD_BODY_REJECTED = re.compile(
+    r"\b(?:400 Client Error|413 Client Error|413 (?:Payload|Content) Too Large|500 Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)\b",
+    re.I,
+)
 _TRANSFER_FAILURE_RE = re.compile(r"^\[colab\]\s+(?:upload|download)\s+failed\b", re.I | re.M)
+_SPLIT_REMOTE_VIDEO = """
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1])
+prefix = sys.argv[2]
+chunk_bytes = int(sys.argv[3])
+marker = sys.argv[4]
+if not source.is_file():
+    raise FileNotFoundError(f"Remote file not found: {source}")
+size = source.stat().st_size
+if size <= 0:
+    raise ValueError("Remote file is empty")
+part_size = min(chunk_bytes, max(1, (size + 1) // 2))
+hasher = hashlib.sha256()
+part_count = 0
+with source.open("rb") as fh:
+    while True:
+        chunk = fh.read(part_size)
+        if not chunk:
+            break
+        hasher.update(chunk)
+        Path(f"{prefix}_{part_count}").write_bytes(chunk)
+        part_count += 1
+print(marker + json.dumps({"size": size, "sha256": hasher.hexdigest(), "part_count": part_count}))
+"""
+_CLEANUP_REMOTE_PARTS = """
+from pathlib import Path
+import sys
+
+prefix = sys.argv[1]
+part_count = int(sys.argv[2])
+for index in range(part_count):
+    Path(f"{prefix}_{index}").unlink(missing_ok=True)
+"""
 _ASSEMBLE_VIDEO = """
 import hashlib
 from pathlib import Path
@@ -1356,7 +1417,9 @@ def run_argv_monitored(
         )
         launched_ok = False
         launch_combined = ""
-        for launch_try in range(1, 4):
+        launch_backoffs = (2.0, 4.0, 6.0, 10.0)
+        max_launch_tries = len(launch_backoffs) + 1
+        for launch_try in range(1, max_launch_tries + 1):
             rc_l, out_l, err_l = _run_wsl_colab_argv(
                 ["exec", "-s", safe_session, "--timeout", "30"],
                 timeout=40,
@@ -1372,14 +1435,17 @@ def run_argv_monitored(
             if rc_l == 0 and _AUTODUB_LAUNCH_MARKER in out_l:
                 launched_ok = True
                 break
-            if launch_try < 3 and _is_transient_transport_error(launch_combined):
+            if launch_try < max_launch_tries and _is_transient_transport_error(launch_combined):
+                delay_l = launch_backoffs[launch_try - 1]
                 logger.warning(
-                    "Khởi chạy %s trên %s gặp rớt kết nối tạm (lần %d), tự thử lại...",
+                    "Khởi chạy %s trên %s gặp rớt kết nối tạm (lần %d/%d), thử lại sau %.0fs...",
                     safe_tag,
                     safe_session,
                     launch_try,
+                    max_launch_tries,
+                    delay_l,
                 )
-                if _wait_interruptible(2.0, session_name=safe_session, cancel_check=cancel_check):
+                if _wait_interruptible(delay_l, session_name=safe_session, cancel_check=cancel_check):
                     _kill_remote_monitored_job(safe_session, pid_file)
                     return False, "Tác vụ đã bị hủy bởi yêu cầu dừng."
                 continue
@@ -1432,7 +1498,10 @@ def run_argv_monitored(
 
             if poll_payload is None:
                 consecutive_poll_failures += 1
-                poll_sleep = base_poll_sleep
+                poll_sleep = min(
+                    max_poll_sleep,
+                    base_poll_sleep * (1.5 ** min(consecutive_poll_failures - 1, 4)),
+                )
                 err_snip = redact_secrets(f"{out_p}\n{err_p}".strip(), extra_secrets=secret_values)
                 logger.warning(
                     "Poll %s trên %s tạm gián đoạn (lần %d/%d): %s",
@@ -1536,6 +1605,173 @@ def exec_cmd(
     return exec_argv(session_name, argv, cwd=cwd, timeout=timeout)
 
 
+def _download_single_attempt(
+    session_name: str,
+    remote_src: str,
+    dest_file: Path,
+    *,
+    timeout: int,
+    cancel_check: Optional[Callable[[], bool]],
+    retry_delays: Sequence[float] = (2.0, 5.0),
+) -> Tuple[bool, int, str]:
+    def remove_partial() -> Optional[str]:
+        try:
+            if dest_file.exists() or dest_file.is_symlink():
+                dest_file.unlink()
+        except OSError as exc:
+            return redact_secrets(str(exc))
+        return None
+
+    combined = ""
+    last_rc = 1
+    max_attempts = len(retry_delays) + 1
+    for attempt_idx in range(1, max_attempts + 1):
+        cleanup_error = remove_partial()
+        if cleanup_error:
+            return False, -2, f"Không thể xóa file download cũ: {cleanup_error}"
+        rc, stdout, stderr = _run_wsl_colab_argv(
+            ["download", "-s", session_name, remote_src, to_wsl_path(dest_file)],
+            timeout=timeout,
+            cancel_check=cancel_check,
+            session_name=session_name,
+        )
+        last_rc = rc
+        combined = redact_secrets(f"{stdout}\n{stderr}".strip())
+        if rc == -3:
+            remove_partial()
+            return (
+                False,
+                -3,
+                f"Tác vụ đã bị hủy bởi yêu cầu dừng. {combined}".strip()
+                if combined
+                else "Tác vụ đã bị hủy bởi yêu cầu dừng.",
+            )
+        file_ready = False
+        try:
+            file_ready = dest_file.is_file() and dest_file.stat().st_size > 0
+        except OSError:
+            pass
+        if rc == 0 and not _TRANSFER_FAILURE_RE.search(combined) and file_ready:
+            return True, 0, str(dest_file)
+        cleanup_error = remove_partial()
+        if cleanup_error:
+            combined = f"{combined}\nKhông thể xóa file download không hợp lệ: {cleanup_error}".strip()
+        if attempt_idx < max_attempts and _is_transient_transport_error(combined):
+            delay_s = float(retry_delays[attempt_idx - 1])
+            logger.warning(
+                "Download %s gặp rớt kết nối tạm (lần %d/%d), thử lại sau %.1fs...",
+                dest_file.name,
+                attempt_idx,
+                max_attempts,
+                delay_s,
+            )
+            if _wait_interruptible(delay_s, session_name=session_name, cancel_check=cancel_check):
+                return False, -3, "Tác vụ đã bị hủy bởi yêu cầu dừng."
+            continue
+        break
+    return False, last_rc, combined or "Lỗi download."
+
+
+def _download_video_in_parts(
+    session_name: str,
+    filename: str,
+    expected_file: Path,
+    *,
+    timeout: int,
+    cancel_check: Optional[Callable[[], bool]],
+) -> Tuple[bool, str]:
+    prefix = f".autodub_dl_{uuid.uuid4().hex}"
+    deadline = time.monotonic() + max(10, int(timeout))
+    remaining = max(1, int(deadline - time.monotonic()))
+    split_ok, split_out = exec_argv(
+        session_name,
+        [
+            "python3",
+            "-c",
+            f"exec({_SPLIT_REMOTE_VIDEO!r})",
+            filename,
+            prefix,
+            str(_DOWNLOAD_CHUNK_BYTES),
+            _AUTODUB_DL_SPLIT_MARKER,
+        ],
+        cwd="/content",
+        timeout=min(120, remaining),
+        cancel_check=cancel_check,
+    )
+    if not split_ok:
+        return False, f"Không chia nhỏ được video trên Colab để tải từng phần: {split_out}"
+
+    meta: Optional[Dict[str, Any]] = None
+    for line in reversed((split_out or "").splitlines()):
+        stripped = line.strip()
+        idx = stripped.find(_AUTODUB_DL_SPLIT_MARKER)
+        if idx >= 0:
+            try:
+                parsed = json.loads(stripped[idx + len(_AUTODUB_DL_SPLIT_MARKER) :])
+                if isinstance(parsed, dict):
+                    meta = parsed
+                    break
+            except json.JSONDecodeError:
+                continue
+    if not meta:
+        return False, "Không đọc được thông tin chia phần video từ Colab."
+
+    expected_size = int(meta.get("size") or 0)
+    expected_sha = str(meta.get("sha256") or "").strip().lower()
+    part_count = int(meta.get("part_count") or 0)
+    if expected_size <= 0 or part_count <= 0 or not expected_sha:
+        return False, "Thông tin chia phần video từ Colab không hợp lệ."
+
+    assembled = expected_file.with_name(f".{expected_file.name}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        with tempfile.TemporaryDirectory(prefix="autodub_download_") as scratch:
+            part_local = Path(scratch) / "chunk.bin"
+            hasher = hashlib.sha256()
+            written = 0
+            with assembled.open("wb") as out_fh:
+                for part_idx in range(part_count):
+                    if _is_session_aborted(session_name) or (cancel_check and cancel_check()):
+                        return False, "Tác vụ đã bị hủy trong lúc tải từng phần."
+                    remaining = int(deadline - time.monotonic())
+                    if remaining <= 0:
+                        return False, "Hết thời gian tải video theo từng phần."
+                    ok_part, rc_part, detail_part = _download_single_attempt(
+                        session_name,
+                        f"content/{prefix}_{part_idx}",
+                        part_local,
+                        timeout=remaining,
+                        cancel_check=cancel_check,
+                        retry_delays=(1.5, 4.0),
+                    )
+                    if not ok_part:
+                        if rc_part == -3:
+                            return False, "Tác vụ đã bị hủy trong lúc tải từng phần."
+                        return False, f"Tải phần {part_idx + 1}/{part_count} thất bại: {detail_part}"
+                    with part_local.open("rb") as pf:
+                        for buf in iter(lambda: pf.read(1 << 20), b""):
+                            out_fh.write(buf)
+                            hasher.update(buf)
+                            written += len(buf)
+                    part_local.unlink(missing_ok=True)
+            if written != expected_size or hasher.hexdigest() != expected_sha:
+                return False, "Kích thước hoặc SHA256 sau khi ghép video tải từng phần không khớp."
+        os.replace(assembled, expected_file)
+        return True, str(expected_file)
+    except OSError as exc:
+        return False, f"Lỗi ghi file khi tải video theo từng phần: {redact_secrets(str(exc))}"
+    finally:
+        assembled.unlink(missing_ok=True)
+        try:
+            exec_argv(
+                session_name,
+                ["python3", "-c", f"exec({_CLEANUP_REMOTE_PARTS!r})", prefix, str(part_count)],
+                cwd="/content",
+                timeout=30,
+            )
+        except Exception:
+            pass
+
+
 def download_file(
     session_name: str,
     remote_filename: str,
@@ -1554,54 +1790,46 @@ def download_file(
     dest_dir = Path(local_dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     expected_file = dest_dir / Path(remote_filename).name
-    wsl_dest_file = to_wsl_path(expected_file)
     remote_src = remote_filename if remote_filename.startswith("content/") else f"content/{remote_filename}"
+    filename = remote_src.removeprefix("content/")
     timeout = int(DEFAULT_CONFIG["download_timeout_seconds"])
 
     logger.info("Đang download %s từ session %s về %s...", remote_src, safe_session, expected_file)
-    combined = ""
+    ok, rc, detail = _download_single_attempt(
+        safe_session,
+        remote_src,
+        expected_file,
+        timeout=timeout,
+        cancel_check=cancel_check,
+    )
+    if ok:
+        logger.info("Download %s thành công.", Path(remote_filename).name)
+        return True, detail
 
-    def remove_partial() -> Optional[str]:
-        try:
-            if expected_file.exists() or expected_file.is_symlink():
-                expected_file.unlink()
-        except OSError as exc:
-            return redact_secrets(str(exc))
-        return None
-
-    for attempt_idx in range(1, 3):
-        cleanup_error = remove_partial()
-        if cleanup_error:
-            return False, f"Không thể xóa file download cũ: {cleanup_error}"
-        rc, stdout, stderr = _run_wsl_colab_argv(
-            ["download", "-s", safe_session, remote_src, wsl_dest_file],
+    low_detail = detail.lower()
+    if (
+        rc != -3
+        and not _is_session_aborted(safe_session)
+        and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", filename)
+        and Path(filename).suffix.lower() in ALLOWED_VIDEO_EXTENSIONS
+        and "file or directory not found" not in low_detail
+        and "404 client error" not in low_detail
+        and (_DOWNLOAD_BODY_REJECTED.search(detail) or _is_transient_transport_error(detail))
+    ):
+        logger.warning("Download trọn video %s thất bại; thử tải từng phần có xác minh SHA256.", filename)
+        part_ok, part_detail = _download_video_in_parts(
+            safe_session,
+            filename,
+            expected_file,
             timeout=timeout,
             cancel_check=cancel_check,
-            session_name=safe_session,
         )
-        combined = redact_secrets(f"{stdout}\n{stderr}".strip())
-        if rc == -3:
-            remove_partial()
-            return False, f"Tác vụ đã bị hủy bởi yêu cầu dừng. {combined}".strip() if combined else "Tác vụ đã bị hủy bởi yêu cầu dừng."
-        file_ready = False
-        try:
-            file_ready = expected_file.is_file() and expected_file.stat().st_size > 0
-        except OSError:
-            pass
-        if rc == 0 and not _TRANSFER_FAILURE_RE.search(combined) and file_ready:
-            logger.info("Download %s thành công.", Path(remote_filename).name)
-            return True, str(expected_file)
-        cleanup_error = remove_partial()
-        if cleanup_error:
-            combined = f"{combined}\nKhông thể xóa file download không hợp lệ: {cleanup_error}".strip()
-        if attempt_idx < 2 and _is_transient_transport_error(combined):
-            logger.warning("Download %s gặp rớt kết nối tạm (lần %d), tự thử lại...", Path(remote_filename).name, attempt_idx)
-            if _wait_interruptible(1.5, session_name=safe_session, cancel_check=cancel_check):
-                return False, "Tác vụ đã bị hủy bởi yêu cầu dừng."
-            continue
-        break
+        if part_ok:
+            logger.info("Download %s theo từng phần thành công.", filename)
+            return True, part_detail
+        return False, f"{detail}\nTải video theo từng phần thất bại: {part_detail}"
 
-    return False, combined or "Lỗi download."
+    return False, detail
 
 
 def stop_session(session_name: str) -> Tuple[bool, str]:

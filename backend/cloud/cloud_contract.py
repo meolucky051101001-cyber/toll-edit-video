@@ -294,6 +294,7 @@ ERROR_REMEDIATION_MAP: Dict[str, str] = {
     CloudErrorCode.CONFLICT_ALREADY_CLAIMED.value: "Job đã được worker khác tiếp nhận. Làm mới hàng đợi để xem tiến độ.",
     CloudErrorCode.PROVIDER_UNAVAILABLE.value: "Không kết nối được Google Colab CLI/WSL. Kiểm tra đăng nhập Colab và mạng rồi thử lại.",
     CloudErrorCode.SESSION_CREATE_FAILED.value: "Không khởi tạo được máy ảo Colab (có thể hết quota GPU). Thử đổi GPU khác (T4/L4) hoặc thử lại sau.",
+    CloudErrorCode.GPU_ALLOCATION_REFUSED.value: "Google Colab từ chối cấp thêm GPU (giới hạn phiên song song hoặc loại GPU không khả dụng). Giảm số luồng (/concurrency 1), đổi GPU khác (T4/L4) hoặc chờ máy đang chạy hoàn tất.",
     CloudErrorCode.UPLOAD_FAILED.value: "Upload video lên Colab thất bại. Kiểm tra kết nối mạng và dung lượng trống trên runtime.",
     CloudErrorCode.UPLOAD_VERIFICATION_FAILED.value: "Checksum file upload lên Colab không khớp. Gửi lại job để upload lại.",
     CloudErrorCode.EXEC_FAILED.value: "Pipeline trên Colab gặp lỗi thực thi. Xem thông báo bước lỗi trước khi chạy lại.",
@@ -1280,7 +1281,7 @@ class CloudJobOptionsSnapshot:
         return cls(
             gpu_type=str(data.get("gpu_type", "T4")),
             task_type=str(data.get("task_type", "full_pipeline")),
-            voice=str(data.get("voice", "BV562_streaming")),
+            voice=str(data.get("voice", "auto")),
             cu_estimated=float(data.get("cu_estimated", 0.5)),
             cu_budget_daily=float(
                 data.get("cu_budget_daily", DEFAULT_CONFIG["cu_budget_daily"])
@@ -1536,7 +1537,7 @@ def _build_contract_from_job(
         options_snapshot=CloudJobOptionsSnapshot(
             gpu_type=str(getattr(job, "gpu_type", None) or job_opts.get("gpu_type", "T4")),
             task_type=str(getattr(job, "task_type", None) or job_opts.get("task_type", "full_pipeline")),
-            voice=str(getattr(job, "voice", None) or job_opts.get("voice", "BV562_streaming")),
+            voice=str(getattr(job, "voice", None) or job_opts.get("voice", "auto")),
             cu_estimated=float(getattr(job, "cu_estimated", 0.5)),
             cu_budget_daily=float(budget_daily),
             output_prefix=str(job_opts.get("output_prefix") or DEFAULT_CONFIG.get("output_prefix", "cloud_")),
@@ -1603,7 +1604,7 @@ def admit_and_enqueue_job(
     source_job_id: Optional[str] = None,
     gpu_type: str = "T4",
     task_type: str = "full_pipeline",
-    voice: str = "BV562_streaming",
+    voice: str = "auto",
     cu_estimated: float = 0.5,
     cu_buffer: Optional[float] = None,
     allowed_roots: Optional[Sequence[str | Path]] = None,

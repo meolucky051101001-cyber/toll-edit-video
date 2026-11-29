@@ -949,6 +949,9 @@ def _verify_models_readiness(manifest: Dict[str, Any], workdir: Path) -> Tuple[b
 
     if models.get("tts"):
         try:
+            tts_cfg = models["tts"] if isinstance(models["tts"], dict) else {}
+            if "vieneu" in str(tts_cfg.get("primary") or "").lower():
+                importlib.import_module("vieneu")
             importlib.import_module("capcut_tts_api")
             importlib.import_module("edge_tts")
         except Exception as exc:

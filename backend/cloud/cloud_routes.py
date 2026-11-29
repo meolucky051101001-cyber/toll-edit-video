@@ -431,7 +431,7 @@ async def api_cloud_enqueue(request: Request, payload: Dict[str, Any] = Body(...
 
     gpu_type = payload["gpu_type"] if "gpu_type" in payload else await asyncio.to_thread(get_cloud_default_gpu, store)
     task_type = payload.get("task_type", "full_pipeline")
-    voice = payload.get("voice", "BV562_streaming")
+    voice = payload.get("voice", "auto")
     if not isinstance(gpu_type, str) or not isinstance(task_type, str) or not isinstance(voice, str):
         raise HTTPException(status_code=400, detail="gpu_type, task_type và voice phải là chuỗi hợp lệ.")
 

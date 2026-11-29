@@ -67,12 +67,19 @@ VOICE_ALIASES: Dict[str, str] = {
     "tudong": "auto",
     "tựđộng": "auto",
     "v1": "auto",
+    "trucly": "vieneu-trucly",
+    "trúcly": "vieneu-trucly",
+    "vieneu-trucly": "vieneu-trucly",
+    "nu": "vieneu-trucly",
+    "nữ": "vieneu-trucly",
+    "haidang": "vieneu-haidang",
+    "hảiđăng": "vieneu-haidang",
+    "vieneu-haidang": "vieneu-haidang",
+    "nam": "vieneu-haidang",
     "mai": "BV562_streaming",
-    "nu": "BV562_streaming",
-    "nữ": "BV562_streaming",
     "bv562": "BV562_streaming",
     "bv562_streaming": "BV562_streaming",
-    "nam": "BV075_streaming",
+    "thanhnien": "BV075_streaming",
     "bv075": "BV075_streaming",
     "bv075_streaming": "BV075_streaming",
     "tuoivui": "BV421_vivn_streaming",
@@ -86,8 +93,10 @@ VOICE_ALIASES: Dict[str, str] = {
 }
 
 VOICE_LABELS: Dict[str, str] = {
-    "auto": "Tự động Nam/Nữ chuẩn V1 (Mai / Thanh Niên)",
-    "BV562_streaming": "CapCut · Mai (Nữ chuẩn V1)",
+    "auto": "Tự động Nam/Nữ chuẩn V1 (Trúc Ly / Hải Đăng)",
+    "vieneu-trucly": "VieNeu · Trúc Ly (Nữ Bắc 48k)",
+    "vieneu-haidang": "VieNeu · Hải Đăng (Nam Bắc 48k)",
+    "BV562_streaming": "CapCut · Mai (Nữ)",
     "BV075_streaming": "CapCut · Thanh Niên Tự Tin (Nam)",
     "BV421_vivn_streaming": "CapCut · Cô Gái Tươi Vui",
     "vi-VN-HoaiMyNeural": "Edge · Hoài My (Nữ)",
@@ -121,7 +130,7 @@ def resolve_voice_choice(raw_value: str) -> str:
     mapped = VOICE_ALIASES.get(cleaned.lower(), cleaned)
     if mapped not in ALLOWED_VOICES:
         raise CloudValidationError(
-            "Giọng đọc không hợp lệ. Chọn: `auto`, `mai`, `nam`, `tuoivui`, `hoaimy`, `namminh`.",
+            "Giọng đọc không hợp lệ. Chọn: `auto`, `trucly`, `haidang`, `mai`, `bv075`, `tuoivui`, `hoaimy`, `namminh`.",
             code="UNSUPPORTED_VOICE",
         )
     return validate_voice(mapped)
@@ -539,7 +548,7 @@ class CloudTelegramBotService:
             "🛠 *Lệnh điều khiển nhanh:*\n"
             "• `/status` — Xem số dư CU Colab & hàng đợi\n"
             "• `/gpu T4` hoặc `/gpu L4` — Đổi loại GPU\n"
-            "• `/voice auto|mai|nam|tuoivui|hoaimy|namminh` — Đổi giọng\n"
+            "• `/voice auto|trucly|haidang|mai|bv075|hoaimy|namminh` — Đổi giọng\n"
             "• `/budget <số_CU>` — Đổi trần bảo vệ CU/ngày\n"
             "• `/concurrency [1-4]` — Xem hoặc đổi số video Cloud chạy song song\n"
             "• `/stop` — Huỷ job & thu hồi ngay máy ảo Colab"
@@ -630,12 +639,14 @@ class CloudTelegramBotService:
             prefs = self.state_files.get_prefs()
             options_txt = "\n".join(
                 [
-                    "• `/voice auto` — Tự động Nam/Nữ chuẩn V1 (Mặc định)",
-                    "• `/voice mai` — CapCut Mai (Nữ chuẩn V1)",
-                    "• `/voice nam` — CapCut Thanh Niên Tự Tin (Nam)",
-                    "• `/voice tuoivui` — CapCut Cô Gái Tươi Vui",
-                    "• `/voice hoaimy` — Edge Hoài My (Nữ)",
-                    "• `/voice namminh` — Edge Nam Minh (Nam)",
+                    "• `/voice auto` — Tự động Nam/Nữ chuẩn V1 (Trúc Ly / Hải Đăng · Mặc định)",
+                    "• `/voice trucly` (hoặc `nu`) — VieNeu · Trúc Ly (Nữ Bắc 48k)",
+                    "• `/voice haidang` (hoặc `nam`) — VieNeu · Hải Đăng (Nam Bắc 48k)",
+                    "• `/voice mai` — CapCut · Mai (Nữ)",
+                    "• `/voice bv075` — CapCut · Thanh Niên Tự Tin (Nam)",
+                    "• `/voice tuoivui` — CapCut · Cô Gái Tươi Vui",
+                    "• `/voice hoaimy` — Edge · Hoài My (Nữ)",
+                    "• `/voice namminh` — Edge · Nam Minh (Nam)",
                 ]
             )
             await update.effective_message.reply_text(
