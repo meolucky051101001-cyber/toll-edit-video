@@ -42,11 +42,74 @@ ASR_SEVERE_AVG_LOGPROB = -2.0
 ASR_TOLERATED_LOW_CONF_MAX_SECONDS = 1.5
 ASR_TOLERATED_LOW_CONF_MAX_RATIO = 0.10
 
-VOICE_FEMALE_PARAM = "BV562_streaming"
-VOICE_MALE_PARAM = "BV075_streaming"
+VOICE_FEMALE_PARAM = "vieneu-trucly"
+VOICE_MALE_PARAM = "vieneu-haidang"
 PITCH_BOUNDARY_HZ = 180.0
 MIN_VOICED_FRAMES = 12
 CONFIDENCE_THRESHOLD = 0.70
+
+VIENEU_VOICE_PARAM_MAP: dict[str, str] = {
+    "vieneu-trucly": "Trúc Ly",
+    "trucly": "Trúc Ly",
+    "trúc ly": "Trúc Ly",
+    "vieneu-haidang": "Hải Đăng",
+    "haidang": "Hải Đăng",
+    "hải đăng": "Hải Đăng",
+    "vieneu-maianh": "Mai Anh",
+    "mai anh": "Mai Anh",
+    "vieneu-thienminh": "Thiện Minh",
+    "thiện minh": "Thiện Minh",
+    "vieneu-thuydung": "Thùy Dung",
+    "thùy dung": "Thùy Dung",
+    "vieneu-adambua": "Adam bựa",
+    "adam bựa": "Adam bựa",
+    "vieneu-thaison": "Thái Sơn",
+    "thái sơn": "Thái Sơn",
+    "vieneu-phamtuyen": "Phạm Tuyên",
+    "phạm tuyên": "Phạm Tuyên",
+    "vieneu-ngochuyen": "Ngọc Huyền",
+    "ngọc huyền": "Ngọc Huyền",
+    "vieneu-ngoctran": "Ngọc Trân",
+    "ngọc trân": "Ngọc Trân",
+    "vieneu-quangson": "Quang Sơn",
+    "quang sơn": "Quang Sơn",
+    "vieneu-myduyen": "Mỹ Duyên",
+    "mỹ duyên": "Mỹ Duyên",
+    "vieneu-quynhanh": "Quỳnh Anh",
+    "quỳnh anh": "Quỳnh Anh",
+    "vieneu-thanhbinh": "Thanh Bình",
+    "thanh bình": "Thanh Bình",
+}
+VIENEU_MALE_VOICE_KEYS: frozenset[str] = frozenset({
+    "vieneu-haidang", "haidang", "hải đăng",
+    "vieneu-thienminh", "thiện minh",
+    "vieneu-adambua", "adam bựa",
+    "vieneu-thaison", "thái sơn",
+    "vieneu-phamtuyen", "phạm tuyên",
+    "vieneu-quangson", "quang sơn",
+    "vieneu-thanhbinh", "thanh bình",
+})
+VIENEU_FEMALE_VOICE_KEYS: frozenset[str] = frozenset({
+    "vieneu-trucly", "trucly", "trúc ly",
+    "vieneu-maianh", "mai anh",
+    "vieneu-thuydung", "thùy dung",
+    "vieneu-ngochuyen", "ngọc huyền",
+    "vieneu-ngoctran", "ngọc trân",
+    "vieneu-myduyen", "mỹ duyên",
+    "vieneu-quynhanh", "quỳnh anh",
+})
+
+
+def _resolve_vieneu_voice_param(raw_voice: str) -> str | None:
+    cleaned = str(raw_voice or "").strip()
+    if not cleaned:
+        return None
+    mapped = VIENEU_VOICE_PARAM_MAP.get(cleaned.lower())
+    if mapped:
+        return mapped
+    if cleaned.lower().startswith("vieneu-"):
+        return cleaned[len("vieneu-") :].strip() or "Trúc Ly"
+    return None
 
 
 DEFAULT_V1_RUNTIME_PROFILE: dict = {
@@ -72,8 +135,8 @@ DEFAULT_V1_RUNTIME_PROFILE: dict = {
     },
     "auto_voice": {
         "enabled": True,
-        "female_voice_id": "capcut-BV562_streaming",
-        "male_voice_id": "capcut-BV075_streaming",
+        "female_voice_id": "vieneu-trucly",
+        "male_voice_id": "vieneu-haidang",
         "dual_voice": False,
     },
     "glossary": {},
@@ -1827,9 +1890,9 @@ def resolve_cloud_voice_choice(
         )
     else:
         low_req = req.lower()
-        if "075" in low_req or "namminh" in low_req:
+        if "075" in low_req or "namminh" in low_req or low_req in VIENEU_MALE_VOICE_KEYS:
             inferred_gender = "male"
-        elif "562" in low_req or "421" in low_req or "hoaimy" in low_req:
+        elif "562" in low_req or "421" in low_req or "hoaimy" in low_req or low_req in VIENEU_FEMALE_VOICE_KEYS:
             inferred_gender = "female"
         else:
             inferred_gender = "unknown"
@@ -2386,6 +2449,125 @@ def generate_capcut_tts_single(
     return False
 
 
+_VIENEU_TTS_LOCK = threading.Lock()
+_VIENEU_TTS_INSTANCE = None
+
+
+def _get_cloud_vieneu_tts():
+    global _VIENEU_TTS_INSTANCE
+    if _VIENEU_TTS_INSTANCE is None:
+        with _VIENEU_TTS_LOCK:
+            if _VIENEU_TTS_INSTANCE is None:
+                import gc
+                try:
+                    import torch
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                import vieneu
+
+                last_exc: Exception | None = None
+                for load_try in range(1, 3):
+                    try:
+                        print("  -> Đang nạp VieNeu-TTS v3 Turbo trên GPU...", flush=True)
+                        _VIENEU_TTS_INSTANCE = vieneu.Vieneu(mode="v3turbo")
+                        print("  -> VieNeu-TTS v3 Turbo đã sẵn sàng!", flush=True)
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if load_try < 2:
+                            print(f"    [VieNeu Load Warn attempt {load_try}/2] {type(exc).__name__}: {exc}", flush=True)
+                            time.sleep(2.0)
+                if _VIENEU_TTS_INSTANCE is None:
+                    raise RuntimeError(f"Không nạp được VieNeu-TTS v3 Turbo: {last_exc}") from last_exc
+    return _VIENEU_TTS_INSTANCE
+
+
+def _release_cloud_vieneu_tts() -> None:
+    global _VIENEU_TTS_INSTANCE
+    with _VIENEU_TTS_LOCK:
+        _VIENEU_TTS_INSTANCE = None
+    try:
+        import gc
+        gc.collect()
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def generate_vieneu_tts_single(
+    text: str,
+    voice_param: str,
+    out_file: str,
+    *,
+    max_retries: int = 2,
+) -> bool:
+    """Tổng hợp giọng đọc VieNeu-TTS v3 Turbo (48kHz) và kiểm tra decode file trước khi chấp nhận."""
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return False
+    tmp_wav = f"{out_file}.vieneu.wav"
+    tmp_out = f"{out_file}.part"
+    attempts = max(1, int(max_retries))
+    for attempt in range(1, attempts + 1):
+        try:
+            for stale in (tmp_wav, tmp_out):
+                if os.path.exists(stale):
+                    os.remove(stale)
+            tts = _get_cloud_vieneu_tts()
+            with _VIENEU_TTS_LOCK:
+                audio = tts.infer(
+                    clean_text,
+                    voice=voice_param,
+                    apply_watermark=False,
+                    denoise=True,
+                    temperature=0.8,
+                    repetition_penalty=1.2,
+                )
+            if out_file.lower().endswith(".mp3"):
+                tts.save(audio, tmp_wav)
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    tmp_wav,
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                    "-f",
+                    "mp3",
+                    tmp_out,
+                ]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=60)
+            else:
+                tts.save(audio, tmp_out)
+            validate_tts_audio_file(tmp_out)
+            os.replace(tmp_out, out_file)
+            return True
+        except Exception as exc:
+            print(
+                f"    [VieNeu TTS Warn attempt {attempt}/{attempts}] ({voice_param}): {type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            if attempt < attempts:
+                time.sleep(min(2.0, 0.5 * attempt))
+        finally:
+            for stale in (tmp_wav, tmp_out):
+                if os.path.exists(stale):
+                    try:
+                        os.remove(stale)
+                    except OSError:
+                        pass
+    return False
+
+
 async def generate_single_tts(text: str, voice: str, out_file: str):
     import edge_tts
 
@@ -2542,15 +2724,27 @@ def step5_generate_tts(
             "Không phát hiện câu thoại nào trong video; chặn xuất bản lồng tiếng rỗng.",
         )
 
+    vieneu_voice_param = _resolve_vieneu_voice_param(voice)
+    is_vieneu = bool(vieneu_voice_param)
     is_edge_explicit = voice.lower().startswith("vi-vn-")
-    is_capcut = (voice.startswith("BV") or "capcut" in voice.lower()) and not is_edge_explicit
+    is_capcut = (voice.startswith("BV") or "capcut" in voice.lower()) and not is_edge_explicit and not is_vieneu
     capcut_voice = voice.replace("capcut-", "") if "capcut-" in voice else voice
     if is_capcut and not capcut_voice.startswith("BV"):
         capcut_voice = "BV562_streaming"
 
-    edge_fallback = "vi-VN-NamMinhNeural" if ("075" in voice or "male" in voice.lower()) else "vi-VN-HoaiMyNeural"
+    is_male_hint = (
+        "075" in voice
+        or "male" in voice.lower()
+        or voice.strip().lower() in VIENEU_MALE_VOICE_KEYS
+    )
+    edge_fallback = "vi-VN-NamMinhNeural" if is_male_hint else "vi-VN-HoaiMyNeural"
     edge_voice_target = voice if is_edge_explicit else edge_fallback
-    engine_name = f"CapCut TTS ({capcut_voice})" if is_capcut else f"Edge TTS ({edge_voice_target})"
+    if is_vieneu:
+        engine_name = f"VieNeu TTS ({vieneu_voice_param})"
+    elif is_capcut:
+        engine_name = f"CapCut TTS ({capcut_voice})"
+    else:
+        engine_name = f"Edge TTS ({edge_voice_target})"
 
     log_step(5, 8, f"Tổng hợp giọng đọc lồng tiếng ({engine_name})...")
     with _SHORTEN_DEMOTED_LOCK:
@@ -2568,9 +2762,9 @@ def step5_generate_tts(
             )
 
     try:
-        tts_concurrency = min(6, max(1, int(os.getenv("CLOUD_TTS_CONCURRENCY", "5") or 5)))
+        tts_concurrency = 1 if is_vieneu else min(6, max(1, int(os.getenv("CLOUD_TTS_CONCURRENCY", "5") or 5)))
     except ValueError:
-        tts_concurrency = 5
+        tts_concurrency = 1 if is_vieneu else 5
 
     async def _run_all():
         nonlocal fallback_used
@@ -2592,7 +2786,26 @@ def step5_generate_tts(
 
             async with sem:
                 success = False
-                if is_capcut:
+                if is_vieneu:
+                    success = await asyncio.to_thread(
+                        generate_vieneu_tts_single,
+                        t_text,
+                        str(vieneu_voice_param),
+                        out_path,
+                    )
+                    if success:
+                        s["tts_engine_used"] = "vieneu_tts"
+                    elif allow_edge_tts_fallback:
+                        for edge_try in range(1, 3):
+                            try:
+                                await generate_single_tts(t_text, edge_fallback, out_path)
+                                success = True
+                                fallback_used = True
+                                s["tts_engine_used"] = "edge_tts_fallback"
+                                break
+                            except Exception as e:
+                                print(f"  [WARN] Edge fallback lần {edge_try} đoạn {s['id']}: {e}", flush=True)
+                elif is_capcut:
                     success = await asyncio.to_thread(generate_capcut_tts_single, t_text, capcut_voice, out_path)
                     if success:
                         s["tts_engine_used"] = "capcut_tts"
@@ -2641,168 +2854,175 @@ def step5_generate_tts(
                 f"Tổng hợp giọng đọc TTS thất bại cho câu #{segment['id']} (engine={engine_name}).",
             )
 
-    asyncio.run(_run_all())
-    _write_pipeline_progress(81, 5, 8, "Căn chỉnh thời lượng giọng đọc chống đè lời chuẩn Tool V1...")
-
-    # Nén tốc độ FFmpeg atempo + cắt lặng thừa đầu/cuối đồng bộ 100% Tool V1 Local
     try:
-        from concurrent.futures import ThreadPoolExecutor
-        import threading
-        from v1_timing_solver import build_safe_atempo_filter
+        asyncio.run(_run_all())
+        _write_pipeline_progress(81, 5, 8, "Căn chỉnh thời lượng giọng đọc chống đè lời chuẩn Tool V1...")
 
-        fit_lock = threading.Lock()
-        fit_done = [0]
+        # Nén tốc độ FFmpeg atempo + cắt lặng thừa đầu/cuối đồng bộ 100% Tool V1 Local
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            import threading
+            from v1_timing_solver import build_safe_atempo_filter
 
-        def _prepare_cue_timing(idx_and_seg: tuple[int, dict]) -> dict:
-            idx, s = idx_and_seg
-            tts_p = _trim_tts_silence_in_process(str(s.get("tts_path") or ""))
-            s["tts_path"] = tts_p
-            raw_dur = validate_tts_audio_file(str(tts_p or ""))
-            next_boundary = (
-                float(segments[idx + 1]["start"]) - 0.04
-                if idx + 1 < len(segments)
-                else (float(video_duration) - 0.02 if video_duration else float(s["end"]) + 1.5)
-            )
-            boundary = min(next_boundary, max(float(s["end"]) + 2.5, float(s["start"]) + 3.5))
-            src_start = float(s["start"])
-            base_win_dur = boundary - src_start
-            if base_win_dur <= 0.05:
-                raise PipelineStageError("TTS_GENERATION_FAILED", f"Cue #{s['id']} không có khung đọc hợp lệ.")
+            fit_lock = threading.Lock()
+            fit_done = [0]
 
-            history = [{"text": s["translated_text"], "raw_duration": raw_dur}]
-            base_fit_window = max(0.05, base_win_dur - 0.01)
-
-            best_text = str(s["translated_text"])
-            best_path = str(tts_p)
-            best_dur = float(raw_dur)
-
-            for retry in range(3):
-                if best_dur / base_fit_window <= TTS_NATURAL_MAX_SPEED:
-                    break
-                effective_win = base_win_dur * (0.78 ** retry)
-                eff_key = gemini_key or os.getenv("GEMINI_API_KEY", "")
-                cand_seg = {**s, "translated_text": best_text}
-                try:
-                    replacement = _shorten_translation_for_timing(
-                        cand_seg,
-                        effective_win,
-                        eff_key,
-                        measured_duration_s=best_dur,
-                        key_offset=idx,
-                    )
-                except TypeError:
-                    replacement = _shorten_translation_for_timing(
-                        cand_seg,
-                        effective_win,
-                        eff_key,
-                    )
-                if not replacement or replacement == best_text or any(h["text"] == replacement for h in history):
-                    break
-                cand_mp3 = os.path.join(tts_dir, f"seg_{int(s['id']):04d}_r{retry + 1}.mp3")
-                if is_capcut:
-                    if not generate_capcut_tts_single(replacement, capcut_voice, str(cand_mp3)):
-                        raise PipelineStageError("TTS_GENERATION_FAILED", f"TTS dịch lại thất bại ở cue #{s['id']}.")
-                else:
-                    asyncio.run(generate_single_tts(replacement, edge_voice_target, str(cand_mp3)))
-                cand_path = _trim_tts_silence_in_process(str(cand_mp3))
-                cand_dur = validate_tts_audio_file(str(cand_path))
-                history.append({"text": replacement, "raw_duration": cand_dur})
-                if cand_dur < best_dur:
-                    best_text = replacement
-                    best_path = cand_path
-                    best_dur = cand_dur
-
-            s["translated_text"] = best_text
-            s["tts_path"] = best_path
-            with fit_lock:
-                fit_done[0] += 1
-                cur_n = fit_done[0]
-                if cur_n == 1 or cur_n == total_segs or cur_n % progress_stride == 0:
-                    _write_pipeline_progress(
-                        81,
-                        5,
-                        8,
-                        f"Căn chỉnh thời lượng giọng đọc chống đè lời ({cur_n}/{total_segs} câu)...",
-                    )
-            return {
-                "tts_p": best_path,
-                "raw_dur": best_dur,
-                "boundary": boundary,
-                "src_start": src_start,
-                "base_fit_window": base_fit_window,
-                "history": history,
-            }
-
-        fit_workers = min(4, max(1, total_segs))
-        with ThreadPoolExecutor(max_workers=fit_workers) as pool:
-            prepared_cues = list(pool.map(_prepare_cue_timing, enumerate(segments)))
-
-        adjusted = 0
-        cue_audits = []
-        prev_audio_end = 0.0
-        for idx, (s, prep) in enumerate(zip(segments, prepared_cues)):
-            tts_p = prep["tts_p"]
-            raw_dur = prep["raw_dur"]
-            boundary = prep["boundary"]
-            src_start = prep["src_start"]
-            base_fit_window = prep["base_fit_window"]
-            history = prep["history"]
-
-            min_allowed_start = (prev_audio_end + 0.04) if idx > 0 else 0.0
-            avail_pre_gap = min(TTS_MAX_PRE_BORROW_S, max(0.0, src_start - min_allowed_start))
-
-            # Mượn khoảng lặng trống ngay trước câu (tối đa 220ms, chuẩn voice_cloning.py Local) nếu cần giảm tốc độ nói
-            pre_shift = 0.0
-            if avail_pre_gap > 0.01 and raw_dur > base_fit_window:
-                needed_extra = max(0.0, (raw_dur / 1.35) - base_fit_window)
-                pre_shift = min(avail_pre_gap, max(raw_dur - base_fit_window, needed_extra))
-            tts_start = max(0.0, src_start - pre_shift)
-            win_dur = boundary - tts_start
-            fit_window = max(0.05, win_dur - 0.01)
-
-            speed = max(1.0, raw_dur / fit_window)
-            if speed > TTS_EMERGENCY_MAX_SPEED + 1e-6:
-                raise PipelineStageError(
-                    "TTS_GENERATION_FAILED",
-                    f"Cue #{s['id']} cần {speed:.2f}x sau dịch lại; chặn cắt/đè lời (giới hạn {TTS_EMERGENCY_MAX_SPEED:.2f}x).",
+            def _prepare_cue_timing(idx_and_seg: tuple[int, dict]) -> dict:
+                idx, s = idx_and_seg
+                tts_p = _trim_tts_silence_in_process(str(s.get("tts_path") or ""))
+                s["tts_path"] = tts_p
+                raw_dur = validate_tts_audio_file(str(tts_p or ""))
+                next_boundary = (
+                    float(segments[idx + 1]["start"]) - 0.04
+                    if idx + 1 < len(segments)
+                    else (float(video_duration) - 0.02 if video_duration else float(s["end"]) + 1.5)
                 )
-            original_duration = raw_dur
-            if speed > 1.01:
-                af = build_safe_atempo_filter(speed)
-                if af and af != "anull":
-                    tmp_fit = f"{tts_p}.fit.wav"
-                    fit_cmd = ["ffmpeg", "-y", "-i", tts_p, "-filter:a", af, "-c:a", "pcm_s16le", tmp_fit]
-                    fit_res = subprocess.run(fit_cmd, capture_output=True, text=True, timeout=60)
-                    if fit_res.returncode != 0:
-                        if os.path.exists(tmp_fit):
-                            os.remove(tmp_fit)
-                        raise PipelineStageError(
-                            "TTS_GENERATION_FAILED",
-                            f"FFmpeg atempo thất bại cho câu #{s['id']}: {fit_res.stderr[-200:]}",
+                boundary = min(next_boundary, max(float(s["end"]) + 2.5, float(s["start"]) + 3.5))
+                src_start = float(s["start"])
+                base_win_dur = boundary - src_start
+                if base_win_dur <= 0.05:
+                    raise PipelineStageError("TTS_GENERATION_FAILED", f"Cue #{s['id']} không có khung đọc hợp lệ.")
+
+                history = [{"text": s["translated_text"], "raw_duration": raw_dur}]
+                base_fit_window = max(0.05, base_win_dur - 0.01)
+
+                best_text = str(s["translated_text"])
+                best_path = str(tts_p)
+                best_dur = float(raw_dur)
+
+                for retry in range(3):
+                    if best_dur / base_fit_window <= TTS_NATURAL_MAX_SPEED:
+                        break
+                    effective_win = base_win_dur * (0.78 ** retry)
+                    eff_key = gemini_key or os.getenv("GEMINI_API_KEY", "")
+                    cand_seg = {**s, "translated_text": best_text}
+                    try:
+                        replacement = _shorten_translation_for_timing(
+                            cand_seg,
+                            effective_win,
+                            eff_key,
+                            measured_duration_s=best_dur,
+                            key_offset=idx,
                         )
-                    raw_dur = validate_tts_audio_file(tmp_fit)
-                    tts_p = tmp_fit
-                    s["tts_path"] = tts_p
-                    adjusted += 1
-            s["tts_start"] = round(tts_start, 4)
-            s["tts_duration"] = raw_dur
-            s["tts_speed"] = speed
-            prev_audio_end = tts_start + raw_dur
-            if tts_start + raw_dur > boundary + 0.035:
-                raise PipelineStageError("TTS_GENERATION_FAILED", f"TTS cue #{s['id']} vẫn vượt biên sau atempo.")
-            cue_audits.append({"id": s["id"], "source_text": s["text"], "text": s["translated_text"],
-                "start": s["start"], "tts_start": s["tts_start"], "source_end": s["end"], "boundary": boundary,
-                "raw_duration": original_duration, "duration": raw_dur, "speed": speed,
-                "audio_sha256": _file_sha256(tts_p), "history": history})
-        print(f"  -> Đã xác thực {len(segments)}/{len(segments)} câu TTS; cân chỉnh atempo {adjusted} câu.", flush=True)
-    except PipelineStageError:
-        raise
-    except Exception as exc:
-        raise PipelineStageError("TTS_GENERATION_FAILED", f"Lỗi xử lý thời lượng/timing TTS: {exc}") from exc
+                    except TypeError:
+                        replacement = _shorten_translation_for_timing(
+                            cand_seg,
+                            effective_win,
+                            eff_key,
+                        )
+                    if not replacement or replacement == best_text or any(h["text"] == replacement for h in history):
+                        break
+                    cand_mp3 = os.path.join(tts_dir, f"seg_{int(s['id']):04d}_r{retry + 1}.mp3")
+                    if is_vieneu:
+                        if not generate_vieneu_tts_single(replacement, str(vieneu_voice_param), str(cand_mp3)):
+                            raise PipelineStageError("TTS_GENERATION_FAILED", f"TTS dịch lại thất bại ở cue #{s['id']}.")
+                    elif is_capcut:
+                        if not generate_capcut_tts_single(replacement, capcut_voice, str(cand_mp3)):
+                            raise PipelineStageError("TTS_GENERATION_FAILED", f"TTS dịch lại thất bại ở cue #{s['id']}.")
+                    else:
+                        asyncio.run(generate_single_tts(replacement, edge_voice_target, str(cand_mp3)))
+                    cand_path = _trim_tts_silence_in_process(str(cand_mp3))
+                    cand_dur = validate_tts_audio_file(str(cand_path))
+                    history.append({"text": replacement, "raw_duration": cand_dur})
+                    if cand_dur < best_dur:
+                        best_text = replacement
+                        best_path = cand_path
+                        best_dur = cand_dur
+
+                s["translated_text"] = best_text
+                s["tts_path"] = best_path
+                with fit_lock:
+                    fit_done[0] += 1
+                    cur_n = fit_done[0]
+                    if cur_n == 1 or cur_n == total_segs or cur_n % progress_stride == 0:
+                        _write_pipeline_progress(
+                            81,
+                            5,
+                            8,
+                            f"Căn chỉnh thời lượng giọng đọc chống đè lời ({cur_n}/{total_segs} câu)...",
+                        )
+                return {
+                    "tts_p": best_path,
+                    "raw_dur": best_dur,
+                    "boundary": boundary,
+                    "src_start": src_start,
+                    "base_fit_window": base_fit_window,
+                    "history": history,
+                }
+
+            fit_workers = min(4, max(1, total_segs))
+            with ThreadPoolExecutor(max_workers=fit_workers) as pool:
+                prepared_cues = list(pool.map(_prepare_cue_timing, enumerate(segments)))
+
+            adjusted = 0
+            cue_audits = []
+            prev_audio_end = 0.0
+            for idx, (s, prep) in enumerate(zip(segments, prepared_cues)):
+                tts_p = prep["tts_p"]
+                raw_dur = prep["raw_dur"]
+                boundary = prep["boundary"]
+                src_start = prep["src_start"]
+                base_fit_window = prep["base_fit_window"]
+                history = prep["history"]
+
+                min_allowed_start = (prev_audio_end + 0.04) if idx > 0 else 0.0
+                avail_pre_gap = min(TTS_MAX_PRE_BORROW_S, max(0.0, src_start - min_allowed_start))
+
+                # Mượn khoảng lặng trống ngay trước câu (tối đa 220ms, chuẩn voice_cloning.py Local) nếu cần giảm tốc độ nói
+                pre_shift = 0.0
+                if avail_pre_gap > 0.01 and raw_dur > base_fit_window:
+                    needed_extra = max(0.0, (raw_dur / 1.35) - base_fit_window)
+                    pre_shift = min(avail_pre_gap, max(raw_dur - base_fit_window, needed_extra))
+                tts_start = max(0.0, src_start - pre_shift)
+                win_dur = boundary - tts_start
+                fit_window = max(0.05, win_dur - 0.01)
+
+                speed = max(1.0, raw_dur / fit_window)
+                if speed > TTS_EMERGENCY_MAX_SPEED + 1e-6:
+                    raise PipelineStageError(
+                        "TTS_GENERATION_FAILED",
+                        f"Cue #{s['id']} cần {speed:.2f}x sau dịch lại; chặn cắt/đè lời (giới hạn {TTS_EMERGENCY_MAX_SPEED:.2f}x).",
+                    )
+                original_duration = raw_dur
+                if speed > 1.01:
+                    af = build_safe_atempo_filter(speed)
+                    if af and af != "anull":
+                        tmp_fit = f"{tts_p}.fit.wav"
+                        fit_cmd = ["ffmpeg", "-y", "-i", tts_p, "-filter:a", af, "-c:a", "pcm_s16le", tmp_fit]
+                        fit_res = subprocess.run(fit_cmd, capture_output=True, text=True, timeout=60)
+                        if fit_res.returncode != 0:
+                            if os.path.exists(tmp_fit):
+                                os.remove(tmp_fit)
+                            raise PipelineStageError(
+                                "TTS_GENERATION_FAILED",
+                                f"FFmpeg atempo thất bại cho câu #{s['id']}: {fit_res.stderr[-200:]}",
+                            )
+                        raw_dur = validate_tts_audio_file(tmp_fit)
+                        tts_p = tmp_fit
+                        s["tts_path"] = tts_p
+                        adjusted += 1
+                s["tts_start"] = round(tts_start, 4)
+                s["tts_duration"] = raw_dur
+                s["tts_speed"] = speed
+                prev_audio_end = tts_start + raw_dur
+                if tts_start + raw_dur > boundary + 0.035:
+                    raise PipelineStageError("TTS_GENERATION_FAILED", f"TTS cue #{s['id']} vẫn vượt biên sau atempo.")
+                cue_audits.append({"id": s["id"], "source_text": s["text"], "text": s["translated_text"],
+                    "start": s["start"], "tts_start": s["tts_start"], "source_end": s["end"], "boundary": boundary,
+                    "raw_duration": original_duration, "duration": raw_dur, "speed": speed,
+                    "audio_sha256": _file_sha256(tts_p), "history": history})
+            print(f"  -> Đã xác thực {len(segments)}/{len(segments)} câu TTS; cân chỉnh atempo {adjusted} câu.", flush=True)
+        except PipelineStageError:
+            raise
+        except Exception as exc:
+            raise PipelineStageError("TTS_GENERATION_FAILED", f"Lỗi xử lý thời lượng/timing TTS: {exc}") from exc
+    finally:
+        if is_vieneu:
+            _release_cloud_vieneu_tts()
 
     return {
-        "tts_engine": "capcut_tts" if is_capcut else "edge_tts",
-        "tts_voice": capcut_voice if is_capcut else edge_voice_target,
+        "tts_engine": "vieneu_tts" if is_vieneu else ("capcut_tts" if is_capcut else "edge_tts"),
+        "tts_voice": voice if is_vieneu else (capcut_voice if is_capcut else edge_voice_target),
         "verified_count": len(segments),
         "adjusted_count": adjusted,
         "fallback_used": fallback_used,

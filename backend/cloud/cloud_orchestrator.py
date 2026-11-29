@@ -392,6 +392,73 @@ def _build_warm_reset_argv() -> List[str]:
 _GLOBAL_WARM_LOCK = threading.Lock()
 _GLOBAL_WARM_TIMERS: Dict[Tuple[str, str], threading.Timer] = {}
 _GLOBAL_ORCHESTRATORS: Dict[str, "weakref.WeakSet[CloudOrchestrator]"] = {}
+_GLOBAL_PROVISION_LOCKS: Dict[str, threading.Lock] = {}
+_GLOBAL_PROVISION_WAITERS: Dict[Tuple[str, str], set[str]] = {}
+_GLOBAL_CAPACITY_STATE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_GLOBAL_CAPACITY_EVENTS: Dict[Tuple[str, str], threading.Event] = {}
+
+_PROVISION_412_TOKENS = (
+    "allocation refused",
+    "precondition failed",
+    "too many active sessions",
+    "too many assignments",
+)
+_PROVISION_503_TOKENS = (
+    "hết máy",
+    "no gpu available",
+    "no capacity",
+    "no machines",
+    "capacity limit",
+    "quota",
+    "service unavailable",
+    "temporarily unavailable",
+)
+
+
+def _classify_provision_error(msg: str) -> Tuple[str, bool]:
+    low = str(msg or "").lower()
+    if "backend rejected accelerator" in low:
+        return CloudErrorCode.GPU_ALLOCATION_REFUSED.value, False
+    if re.search(r"\b412\b", low) or any(tok in low for tok in _PROVISION_412_TOKENS):
+        return CloudErrorCode.GPU_ALLOCATION_REFUSED.value, True
+    if re.search(r"\b503\b", low) or any(tok in low for tok in _PROVISION_503_TOKENS):
+        return CloudErrorCode.PROVIDER_503.value, True
+    return CloudErrorCode.SESSION_CREATE_FAILED.value, False
+
+
+def _get_provision_lock(scope: str) -> threading.Lock:
+    with _GLOBAL_WARM_LOCK:
+        lock = _GLOBAL_PROVISION_LOCKS.get(scope)
+        if lock is None:
+            lock = threading.Lock()
+            _GLOBAL_PROVISION_LOCKS[scope] = lock
+        return lock
+
+
+def _get_capacity_event(scope: str, gpu_norm: str) -> threading.Event:
+    key = (scope, gpu_norm)
+    with _GLOBAL_WARM_LOCK:
+        ev = _GLOBAL_CAPACITY_EVENTS.get(key)
+        if ev is None:
+            ev = threading.Event()
+            _GLOBAL_CAPACITY_EVENTS[key] = ev
+        return ev
+
+
+def _notify_gpu_capacity_available(scope: str, gpu_type: Optional[str]) -> None:
+    gpu_norm = str(gpu_type or "").strip().upper()
+    with _GLOBAL_WARM_LOCK:
+        if gpu_norm:
+            _GLOBAL_CAPACITY_STATE.pop((scope, gpu_norm), None)
+            ev = _GLOBAL_CAPACITY_EVENTS.get((scope, gpu_norm))
+            if ev is not None:
+                ev.set()
+        else:
+            for key in [k for k in _GLOBAL_CAPACITY_STATE if k[0] == scope]:
+                _GLOBAL_CAPACITY_STATE.pop(key, None)
+            for key, ev in list(_GLOBAL_CAPACITY_EVENTS.items()):
+                if key[0] == scope:
+                    ev.set()
 
 
 def _store_scope_key(store: Any) -> str:
@@ -750,6 +817,63 @@ class _JobRun:
                 raise _JobAborted("cancel_event")
         return False, up_msg
 
+    def _download_with_retry(self, remote_filename: str, dest_dir: Path) -> Tuple[bool, str]:
+        retry_delays = DEFAULT_CONFIG.get("cloud_download_retry_delays_seconds", [5, 15])
+        try:
+            delays = [max(0.0, float(delay)) for delay in retry_delays][:2]
+        except (TypeError, ValueError):
+            delays = [5.0, 15.0]
+        dl_msg = ""
+        for attempt_idx in range(len(delays) + 1):
+            self._raise_if_aborted()
+            if _is_session_aborted(self.session_name):
+                self._raise_if_aborted()
+                raise _JobAborted("cancel_event")
+            dl_ok, dl_msg = _call_with_cancel(
+                self.orchestrator.adapter.download_file,
+                self.session_name,
+                remote_filename,
+                dest_dir,
+                cancel_check=self._cancel_probe,
+            )
+            self._raise_if_aborted()
+            if dl_ok:
+                return True, dl_msg
+            failure = str(dl_msg or "").lower()
+            if (
+                attempt_idx >= len(delays)
+                or _is_session_aborted(self.session_name)
+                or any(
+                    token in failure
+                    for token in (
+                        "cancel",
+                        "abort",
+                        "hủy",
+                        "huy",
+                        "file or directory not found",
+                        "no such file",
+                        "404 client error",
+                    )
+                )
+            ):
+                return False, dl_msg
+            logger.warning(
+                "Cloud Job %s: tải %s thất bại lần %d (%s); chờ %.1fs rồi thử lại...",
+                self.job_id,
+                remote_filename,
+                attempt_idx + 1,
+                redact_secrets(str(dl_msg), extra_secrets=self.extra_secrets)[:180],
+                delays[attempt_idx],
+            )
+            if _wait_interruptible(
+                delays[attempt_idx],
+                session_name=self.session_name,
+                cancel_check=self._cancel_probe,
+            ):
+                self._raise_if_aborted()
+                raise _JobAborted("cancel_event")
+        return False, dl_msg
+
     def _update(self, percent: int, step_name: str, **kwargs) -> bool:
         safe_step = redact_secrets(step_name, extra_secrets=self.extra_secrets)
         if "error" in kwargs and kwargs["error"] is not None:
@@ -803,6 +927,7 @@ class _JobRun:
         self.cleanup_result = dict(res)
         if res.get("verified_stopped"):
             self.runtime_end_time = time.time()
+            _notify_gpu_capacity_available(self.orchestrator._scope_key, self.gpu_type)
         # The VM can consume CU while the provider is stopping it. Record
         # that interval before reconciliation freezes the cost ledger.
         self._sync_runtime_usage(check_provider=False)
@@ -845,7 +970,7 @@ class _JobRun:
             else:
                 validate_task_type(getattr(self.job, "task_type", "full_pipeline"))
                 self.voice_choice = validate_voice(
-                    getattr(self.job, "voice", "BV562_streaming") or "BV562_streaming"
+                    getattr(self.job, "voice", "auto") or "auto"
                 )
                 self.validated_input = validate_video_input(
                     self.job.video_path,
@@ -890,16 +1015,50 @@ class _JobRun:
     def _stage_budget_check(self):
         self._mark_stage("budget_check")
         # 1. Kiểm tra số dư Compute Units, độ mới snapshot và ngân sách trước khi cấp phát máy
-        usage = self.orchestrator.adapter.get_usage()
-        if hasattr(self.orchestrator.store, "record_provider_usage_snapshot"):
-            snap = self.orchestrator.store.record_provider_usage_snapshot(usage)
-        else:
-            snap = {
-                "ok": bool(usage.get("ok")),
-                "balance": usage.get("balance"),
-                "is_stale": bool(usage.get("stale", False)),
-                "error": usage.get("error"),
-            }
+        retry_delays_raw = DEFAULT_CONFIG.get("cloud_budget_probe_retry_delays_seconds", [2, 4])
+        try:
+            probe_delays = [max(0.0, float(d)) for d in retry_delays_raw][:2]
+        except (TypeError, ValueError):
+            probe_delays = [2.0, 4.0]
+        usage: Dict[str, Any] = {"ok": False, "error": "Chưa kiểm tra được số dư Colab."}
+        snap: Dict[str, Any] = {"ok": False, "balance": None, "is_stale": True, "error": None}
+        for attempt_idx in range(len(probe_delays) + 1):
+            self._raise_if_aborted()
+            try:
+                raw_usage = self.orchestrator.adapter.get_usage()
+                usage = raw_usage if isinstance(raw_usage, dict) else {"ok": False, "error": "Invalid usage payload"}
+            except Exception as probe_exc:
+                usage = {"ok": False, "error": redact_secrets(str(probe_exc), extra_secrets=self.extra_secrets)}
+
+            explicitly_stale = bool(usage.get("ok")) and bool(usage.get("stale"))
+            can_retry = (not usage.get("ok")) and (not explicitly_stale) and (attempt_idx < len(probe_delays))
+            if can_retry:
+                logger.warning(
+                    "Cloud Job %s: kiểm tra số dư Colab tạm lỗi lần %d (%s); thử lại sau %.1fs.",
+                    self.job_id,
+                    attempt_idx + 1,
+                    redact_secrets(str(usage.get("error") or "disconnected"), extra_secrets=self.extra_secrets)[:160],
+                    probe_delays[attempt_idx],
+                )
+                if _wait_interruptible(
+                    probe_delays[attempt_idx],
+                    session_name=self.session_name,
+                    cancel_check=self._cancel_probe,
+                ):
+                    self._raise_if_aborted()
+                    raise _JobAborted("cancel_event")
+                continue
+
+            if hasattr(self.orchestrator.store, "record_provider_usage_snapshot"):
+                snap = self.orchestrator.store.record_provider_usage_snapshot(usage)
+            else:
+                snap = {
+                    "ok": bool(usage.get("ok")),
+                    "balance": usage.get("balance"),
+                    "is_stale": bool(usage.get("stale", False)),
+                    "error": usage.get("error"),
+                }
+            break
 
         if not snap.get("ok") or snap.get("is_stale"):
             err = redact_secrets(
@@ -986,21 +1145,184 @@ class _JobRun:
 
         return True
 
-    def _provider_confirms_session_absent(self) -> bool:
+    def _inspect_provider_sessions(self) -> Tuple[bool, bool, int]:
         status_fn = getattr(self.orchestrator.adapter, "get_sessions_status", None)
         if not callable(status_fn):
-            return False
+            return False, False, 0
         try:
             status = status_fn()
         except Exception:
-            return False
+            return False, False, 0
         if not isinstance(status, dict) or not status.get("ok"):
-            return False
-        return not any(
-            str(item.get("name") or "") == self.session_name
-            for item in (status.get("sessions") or [])
-            if isinstance(item, dict)
+            return False, False, 0
+        sessions = [item for item in (status.get("sessions") or []) if isinstance(item, dict)]
+        self_present = any(str(item.get("name") or "") == self.session_name for item in sessions)
+        other_active = sum(
+            1
+            for item in sessions
+            if str(item.get("name") or "") != self.session_name and item.get("is_active", True)
         )
+        return True, self_present, other_active
+
+    def _provider_confirms_session_absent(self) -> bool:
+        ok, self_present, _ = self._inspect_provider_sessions()
+        return ok and not self_present
+
+    def _count_other_active_vm_jobs(self) -> int:
+        list_active = getattr(self.orchestrator.store, "list_active_jobs", None)
+        if not callable(list_active):
+            return 0
+        try:
+            jobs = list_active() or []
+        except Exception:
+            return 0
+        return sum(
+            1
+            for item in jobs
+            if getattr(item, "job_id", None) != self.job_id
+            and str(getattr(item, "state", "") or "")
+            in {"uploading", "preparing", "processing", "downloading", "validating"}
+        )
+
+    def _reset_unallocated_session_billing(self) -> None:
+        self.session_may_exist = False
+        self.runtime_start_time = None
+        self.runtime_end_time = None
+        self.cu_accrued = 0.0
+        self.cu_accrual_ts = None
+        self.provider_rate_eligible = False
+        self.orchestrator.store.record_cleanup_result(
+            self.job_id,
+            self.raw_attempt,
+            self.session_name,
+            verified_stopped=True,
+            cleanup_status="verified",
+            attempts=0,
+            error=None,
+        )
+
+    def _adopt_warm_session(self, warm_entry: Tuple[str, Optional[float]]) -> None:
+        self.reused_warm_session, self.warm_parked_at = warm_entry
+        self.session_name = self.reused_warm_session
+        if self.warm_parked_at is not None and not self.warm_idle_ledgered:
+            record_warm_idle = getattr(self.orchestrator.store, "record_warm_idle_usage", None)
+            if callable(record_warm_idle):
+                try:
+                    record_warm_idle(
+                        self.session_name,
+                        self.gpu_type,
+                        parked_at=self.warm_parked_at,
+                        ended_at=time.time(),
+                    )
+                    self.warm_idle_ledgered = True
+                except Exception as exc:
+                    logger.warning(
+                        "Không ghi được CU giữ ấm khi tái sử dụng %s: %s",
+                        self.session_name,
+                        redact_secrets(str(exc)),
+                    )
+        reg_ok = self.orchestrator.store.register_session(
+            self.job_id, self.raw_attempt, self.effective_owner, self.session_name
+        )
+        if self.ownership_attempt is not None and not reg_ok:
+            try:
+                self.orchestrator._verify_or_stop_session(
+                    self.reused_warm_session, extra_secrets=self.extra_secrets
+                )
+            except Exception:
+                pass
+            self._raise_if_aborted()
+            raise _JobAborted("attempt_mismatch", is_lease_lost=True)
+        if not self._update(
+            10,
+            f"Tái sử dụng máy ảo GPU {self.gpu_type} đang giữ ấm ({self.session_name})...",
+            state="provisioning",
+            session_name=self.session_name,
+        ):
+            try:
+                self.orchestrator._verify_or_stop_session(
+                    self.reused_warm_session, extra_secrets=self.extra_secrets
+                )
+            except Exception:
+                pass
+            self._raise_if_aborted()
+            raise _JobAborted("lease_lost", is_lease_lost=True)
+        self.session_may_exist = True
+        self.runtime_start_time = time.time()
+        self.provider_rate_eligible = True
+
+    def _acquire_provision_lock(self) -> threading.Lock:
+        lock = _get_provision_lock(self.orchestrator._scope_key)
+        while not lock.acquire(blocking=False):
+            self._raise_if_aborted()
+            if _wait_interruptible(0.2, session_name=self.session_name, cancel_check=self._cancel_probe):
+                self._raise_if_aborted()
+                raise _JobAborted("cancel_event")
+        return lock
+
+    def _wait_for_capacity_or_warm(
+        self,
+        *,
+        wait_seconds: float,
+        busy_peer_cap: Optional[int],
+    ) -> Optional[Tuple[str, Optional[float]]]:
+        scope = self.orchestrator._scope_key
+        gpu_norm = str(self.gpu_type or "T4").strip().upper()
+        waiter_key = (scope, gpu_norm)
+        poll_s = max(0.05, float(DEFAULT_CONFIG.get("cloud_provision_wait_poll_seconds", 3.0) or 3.0))
+        cap_event = _get_capacity_event(scope, gpu_norm)
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        with _GLOBAL_WARM_LOCK:
+            _GLOBAL_PROVISION_WAITERS.setdefault(waiter_key, set()).add(self.job_id)
+        try:
+            while True:
+                self._raise_if_aborted()
+                warm = self.orchestrator._pop_warm_session_entry(self.gpu_type)
+                if warm is not None:
+                    return warm
+                now_m = time.monotonic()
+                if now_m >= deadline:
+                    return None
+                woke = False
+                if cap_event.is_set():
+                    cap_event.clear()
+                    woke = True
+                if busy_peer_cap is not None and (woke or self._count_other_active_vm_jobs() < busy_peer_cap):
+                    warm = self.orchestrator._pop_warm_session_entry(self.gpu_type)
+                    if warm is not None:
+                        return warm
+                    grace_s = min(poll_s, 1.0, max(0.0, deadline - time.monotonic()))
+                    if grace_s > 0:
+                        if _wait_interruptible(
+                            grace_s, session_name=self.session_name, cancel_check=self._cancel_probe
+                        ):
+                            self._raise_if_aborted()
+                            raise _JobAborted("cancel_event")
+                        warm = self.orchestrator._pop_warm_session_entry(self.gpu_type)
+                        if warm is not None:
+                            return warm
+                    return None
+                slice_s = min(poll_s, max(0.0, deadline - time.monotonic()))
+                slice_end = time.monotonic() + slice_s
+                while time.monotonic() < slice_end:
+                    self._raise_if_aborted()
+                    if cap_event.is_set():
+                        break
+                    step = min(0.2, max(0.0, slice_end - time.monotonic()))
+                    if step <= 0:
+                        break
+                    if _wait_interruptible(
+                        step, session_name=self.session_name, cancel_check=self._cancel_probe
+                    ):
+                        self._raise_if_aborted()
+                        raise _JobAborted("cancel_event")
+        finally:
+            with _GLOBAL_WARM_LOCK:
+                bucket = _GLOBAL_PROVISION_WAITERS.get(waiter_key)
+                if bucket is not None:
+                    bucket.discard(self.job_id)
+                    if not bucket:
+                        _GLOBAL_PROVISION_WAITERS.pop(waiter_key, None)
 
     def _stage_provision(self):
         self._mark_stage("provisioning")
@@ -1008,123 +1330,191 @@ class _JobRun:
         warm_entry = (
             None if self.is_gpu_check else self.orchestrator._pop_warm_session_entry(self.gpu_type)
         )
-        self.reused_warm_session = warm_entry[0] if warm_entry else None
-        self.warm_parked_at = warm_entry[1] if warm_entry else None
-        if self.reused_warm_session:
-            self.session_name = self.reused_warm_session
-            if self.warm_parked_at is not None:
-                record_warm_idle = getattr(self.orchestrator.store, "record_warm_idle_usage", None)
-                if callable(record_warm_idle):
-                    try:
-                        record_warm_idle(
-                            self.session_name,
-                            self.gpu_type,
-                            parked_at=self.warm_parked_at,
-                            ended_at=time.time(),
-                        )
-                        self.warm_idle_ledgered = True
-                    except Exception as exc:
-                        logger.warning(
-                            "Không ghi được CU giữ ấm khi tái sử dụng %s: %s",
-                            self.session_name,
-                            redact_secrets(str(exc)),
-                        )
+        if warm_entry is not None:
+            self._adopt_warm_session(warm_entry)
+            return True
 
-        reg_ok = self.orchestrator.store.register_session(self.job_id, self.raw_attempt, self.effective_owner, self.session_name)
-        if self.ownership_attempt is not None and not reg_ok:
-            if self.reused_warm_session:
-                try:
-                    self.orchestrator._verify_or_stop_session(self.reused_warm_session, extra_secrets=self.extra_secrets)
-                except Exception:
-                    pass
-            self._raise_if_aborted()
-            raise _JobAborted("attempt_mismatch", is_lease_lost=True)
-
-        prov_msg = (
-            f"Tái sử dụng máy ảo GPU {self.gpu_type} đang giữ ấm ({self.session_name})..."
-            if self.reused_warm_session
-            else f"Đang tạo máy ảo GPU {self.gpu_type} trên Colab..."
+        scope = self.orchestrator._scope_key
+        gpu_norm = str(self.gpu_type or "T4").strip().upper()
+        cap_key = (scope, gpu_norm)
+        retry_delays_raw = DEFAULT_CONFIG.get("cloud_provision_retry_delays_seconds", [15, 30, 60])
+        try:
+            standalone_delays = [max(0.0, float(d)) for d in retry_delays_raw]
+        except (TypeError, ValueError):
+            standalone_delays = [15.0, 30.0, 60.0]
+        reprobe_s = max(0.05, float(DEFAULT_CONFIG.get("cloud_provision_peer_reprobe_seconds", 90.0) or 90.0))
+        max_capacity_wait_s = max(
+            0.0, float(DEFAULT_CONFIG.get("cloud_provision_capacity_wait_seconds", 1800.0) or 1800.0)
         )
-        if not self._update(
-            10,
-            prov_msg,
-            state="provisioning",
-            session_name=self.session_name,
-        ):
-            if self.reused_warm_session:
-                try:
-                    self.orchestrator._verify_or_stop_session(self.reused_warm_session, extra_secrets=self.extra_secrets)
-                except Exception:
-                    pass
+        wait_started = time.monotonic()
+        standalone_retry_idx = 0
+
+        while True:
             self._raise_if_aborted()
-            raise _JobAborted("lease_lost", is_lease_lost=True)
+            if not self.is_gpu_check:
+                with _GLOBAL_WARM_LOCK:
+                    cap_info = dict(_GLOBAL_CAPACITY_STATE.get(cap_key) or {})
+                cooldown_until = float(cap_info.get("cooldown_until") or 0.0)
+                recorded_cap = int(cap_info.get("active_peer_count") or 0)
+                cur_peers = self._count_other_active_vm_jobs()
+                remaining_wait = max_capacity_wait_s - (time.monotonic() - wait_started)
+                if (
+                    recorded_cap > 0
+                    and cur_peers >= recorded_cap
+                    and time.monotonic() < cooldown_until
+                    and remaining_wait > 0
+                ):
+                    self._update(
+                        10,
+                        f"Colab tạm giới hạn máy song song (GPU {self.gpu_type}) — đang chờ máy trống hoặc nhận bàn giao...",
+                        state="provisioning",
+                    )
+                    warm_hit = self._wait_for_capacity_or_warm(
+                        wait_seconds=min(cooldown_until - time.monotonic(), remaining_wait),
+                        busy_peer_cap=recorded_cap,
+                    )
+                    if warm_hit is not None:
+                        self._adopt_warm_session(warm_hit)
+                        return True
+                    continue
 
-        if self.reused_warm_session:
-            self.session_may_exist = True
-            self.runtime_start_time = time.time()
-            created, msg = True, f"reused warm session {self.session_name}"
-        else:
-            self.session_may_exist = True
-            self.runtime_start_time = time.time()
-            created, msg = _call_with_cancel(
-                self.orchestrator.adapter.create_session,
-                self.session_name,
-                gpu=self.gpu_type,
-                cancel_check=self._cancel_probe,
-            )
+            prov_lock = self._acquire_provision_lock()
+            try:
+                self._raise_if_aborted()
+                if not self.is_gpu_check:
+                    warm_hit = self.orchestrator._pop_warm_session_entry(self.gpu_type)
+                    if warm_hit is not None:
+                        self._adopt_warm_session(warm_hit)
+                        return True
 
-        self.provider_rate_eligible = bool(created)
-        if not created:
-            provision_error = str(msg).lower()
-            if (
-                re.search(r"\b(?:503|412)\b", provision_error)
-                or any(token in provision_error for token in ("hết máy", "no gpu available", "no capacity", "quota"))
-            ):
-                err_code = CloudErrorCode.PROVIDER_503.value
-            elif "backend rejected accelerator" in provision_error:
-                err_code = CloudErrorCode.GPU_ALLOCATION_REFUSED.value
-            else:
-                err_code = CloudErrorCode.SESSION_CREATE_FAILED.value
-            if (
-                err_code
-                in {
+                reg_ok = self.orchestrator.store.register_session(
+                    self.job_id, self.raw_attempt, self.effective_owner, self.session_name
+                )
+                if self.ownership_attempt is not None and not reg_ok:
+                    self._raise_if_aborted()
+                    raise _JobAborted("attempt_mismatch", is_lease_lost=True)
+
+                if not self._update(
+                    10,
+                    f"Đang tạo máy ảo GPU {self.gpu_type} trên Colab...",
+                    state="provisioning",
+                    session_name=self.session_name,
+                ):
+                    self._raise_if_aborted()
+                    raise _JobAborted("lease_lost", is_lease_lost=True)
+
+                self.session_may_exist = True
+                self.runtime_start_time = time.time()
+                created, msg = _call_with_cancel(
+                    self.orchestrator.adapter.create_session,
+                    self.session_name,
+                    gpu=self.gpu_type,
+                    cancel_check=self._cancel_probe,
+                )
+            finally:
+                prov_lock.release()
+
+            self.provider_rate_eligible = bool(created)
+            err_code = CloudErrorCode.SESSION_CREATE_FAILED.value
+            error = ""
+            is_retryable_capacity = False
+            status_ok = False
+            self_present = False
+            other_active_sessions = 0
+
+            if not created:
+                err_code, is_retryable_capacity = _classify_provision_error(msg)
+                if err_code in {
                     CloudErrorCode.PROVIDER_503.value,
                     CloudErrorCode.GPU_ALLOCATION_REFUSED.value,
-                }
-                and self._provider_confirms_session_absent()
-            ):
-                self.session_may_exist = False
-                self.runtime_start_time = None
-                self.runtime_end_time = None
-                self.cu_accrued = 0.0
-                self.cu_accrual_ts = None
-                self.provider_rate_eligible = False
-                self.orchestrator.store.record_cleanup_result(
-                    self.job_id,
-                    self.raw_attempt,
-                    self.session_name,
-                    verified_stopped=True,
-                    cleanup_status="verified",
-                    attempts=0,
-                    error=None,
+                }:
+                    status_ok, self_present, other_active_sessions = self._inspect_provider_sessions()
+                    if status_ok and not self_present:
+                        self._reset_unallocated_session_billing()
+                error = (
+                    f"Chưa xác nhận kết quả cấp GPU: {msg}"
+                    if self.is_gpu_check and err_code == CloudErrorCode.SESSION_CREATE_FAILED.value
+                    else f"Không thể tạo máy Colab: {msg}"
                 )
-            error = (
-                f"Chưa xác nhận kết quả cấp GPU: {msg}"
-                if self.is_gpu_check and err_code == CloudErrorCode.SESSION_CREATE_FAILED.value
-                else f"Không thể tạo máy Colab: {msg}"
-            )
-        # Đóng race hủy trong lúc create_session: nếu hủy trong/sau khi tạo thì thu hồi ngay, không upload/chạy pipeline.
-        aborted_after_create, abort_reason = self._check_abort()
-        if aborted_after_create:
-            raise _JobAborted(
-                abort_reason,
-                is_lease_lost=(abort_reason in _LEASE_LOST_REASONS),
-                is_budget_exceeded=(abort_reason in ("budget_exceeded", "budget_uncertain")),
-            )
-        if not created:
-            raise _OrchestratorStageError(err_code, error)
 
-        return True
+            # Đóng race hủy trong lúc create_session: nếu hủy trong/sau khi tạo thì thu hồi ngay, không upload/chạy pipeline.
+            aborted_after_create, abort_reason = self._check_abort()
+            if aborted_after_create:
+                raise _JobAborted(
+                    abort_reason,
+                    is_lease_lost=(abort_reason in _LEASE_LOST_REASONS),
+                    is_budget_exceeded=(abort_reason in ("budget_exceeded", "budget_uncertain")),
+                )
+
+            if created:
+                with _GLOBAL_WARM_LOCK:
+                    _GLOBAL_CAPACITY_STATE.pop(cap_key, None)
+                return True
+
+            if (
+                not self.is_gpu_check
+                and is_retryable_capacity
+                and status_ok
+                and not self_present
+            ):
+                active_peers = self._count_other_active_vm_jobs()
+                busy_slots = max(active_peers, other_active_sessions)
+                remaining_wait = max_capacity_wait_s - (time.monotonic() - wait_started)
+                if busy_slots > 0 and remaining_wait > 0:
+                    with _GLOBAL_WARM_LOCK:
+                        _GLOBAL_CAPACITY_STATE[cap_key] = {
+                            "refused_at": time.monotonic(),
+                            "active_peer_count": busy_slots,
+                            "cooldown_until": time.monotonic() + reprobe_s,
+                        }
+                    logger.warning(
+                        "Cloud Job %s: Colab từ chối mở thêm GPU %s (%s) khi có %d phiên đang chạy; chờ nhận máy trống/giữ ấm.",
+                        self.job_id,
+                        self.gpu_type,
+                        err_code,
+                        busy_slots,
+                    )
+                    self._update(
+                        10,
+                        f"Colab tạm giới hạn máy song song (GPU {self.gpu_type}) — đang chờ máy trống hoặc nhận bàn giao...",
+                        state="provisioning",
+                    )
+                    warm_hit = self._wait_for_capacity_or_warm(
+                        wait_seconds=min(reprobe_s, remaining_wait),
+                        busy_peer_cap=active_peers if active_peers > 0 else None,
+                    )
+                    if warm_hit is not None:
+                        self._adopt_warm_session(warm_hit)
+                        return True
+                    continue
+
+                if standalone_retry_idx < len(standalone_delays):
+                    delay_s = standalone_delays[standalone_retry_idx]
+                    standalone_retry_idx += 1
+                    logger.warning(
+                        "Cloud Job %s: Colab tạm từ chối cấp GPU %s (%s); chờ %.0fs rồi tự thử lại (%d/%d).",
+                        self.job_id,
+                        self.gpu_type,
+                        err_code,
+                        delay_s,
+                        standalone_retry_idx,
+                        len(standalone_delays),
+                    )
+                    self._update(
+                        10,
+                        f"Colab tạm quá tải GPU {self.gpu_type} — tự thử cấp lại ({standalone_retry_idx}/{len(standalone_delays)})...",
+                        state="provisioning",
+                    )
+                    warm_hit = self._wait_for_capacity_or_warm(
+                        wait_seconds=delay_s,
+                        busy_peer_cap=None,
+                    )
+                    if warm_hit is not None:
+                        self._adopt_warm_session(warm_hit)
+                        return True
+                    continue
+
+            raise _OrchestratorStageError(err_code, error)
 
     def _stage_gpu_check(self) -> bool:
         self._mark_stage("gpu_check")
@@ -1315,7 +1705,7 @@ class _JobRun:
                 self.session_name,
                 extract_argv,
                 cwd="/content",
-                timeout=90,
+                timeout=180,
                 cancel_check=self._cancel_probe,
                 job_tag="extract",
                 poll_interval_seconds=2.0,
@@ -1326,7 +1716,7 @@ class _JobRun:
                 self.session_name,
                 extract_argv,
                 cwd="/content",
-                timeout=90,
+                timeout=180,
                 cancel_check=self._cancel_probe,
             )
         self._raise_if_aborted()
@@ -1730,12 +2120,9 @@ class _JobRun:
         self.attempt_res_dir.mkdir(parents=True, exist_ok=True)
 
         self._raise_if_aborted()
-        dl_ok, dl_detail = _call_with_cancel(
-            self.orchestrator.adapter.download_file,
-            self.session_name,
+        dl_ok, dl_detail = self._download_with_retry(
             "output_video.mp4",
             self.attempt_res_dir,
-            cancel_check=self._cancel_probe,
         )
         self._raise_if_aborted()
         if not dl_ok:
@@ -2213,6 +2600,8 @@ class CloudOrchestrator:
             except Exception:
                 pass
         with _GLOBAL_WARM_LOCK:
+            if _GLOBAL_PROVISION_WAITERS.get((self._scope_key, gpu_norm)):
+                return True
             peers = list(_GLOBAL_ORCHESTRATORS.get(self._scope_key) or ())
         if self not in peers:
             peers.append(self)
@@ -2565,6 +2954,7 @@ class CloudOrchestrator:
 
         for ev_name in evicted_snames:
             self._stop_warm_session_with_retry_guard(ev_name, gpu_norm)
+        _notify_gpu_capacity_available(self._scope_key, gpu_norm)
         logger.info("Giữ ấm máy ảo %s (%s) tối đa %ds chờ video kế tiếp.", session_name, gpu_norm, ttl_s)
         return True
 
@@ -2730,8 +3120,8 @@ class CloudOrchestrator:
         )
         auto_voice_cfg = {
             "enabled": bool(voice_raw.get("enabled", True)),
-            "female_voice_id": str(voice_raw.get("female_voice_id") or "capcut-BV562_streaming").strip(),
-            "male_voice_id": str(voice_raw.get("male_voice_id") or "capcut-BV075_streaming").strip(),
+            "female_voice_id": str(voice_raw.get("female_voice_id") or "vieneu-trucly").strip(),
+            "male_voice_id": str(voice_raw.get("male_voice_id") or "vieneu-haidang").strip(),
             "dual_voice": bool(voice_raw.get("dual_voice", False)),
         }
 

@@ -86,10 +86,10 @@ def test_auto_voice_locks_male_female_and_never_jumps_past_first_speaker(tmp_pat
     assert res_male["detected_gender"] == "male"
     assert 118.0 <= res_male["median_f0"] <= 132.0
     assert res_male["confidence"] >= 0.70
-    assert res_male["resolved_voice"] == "BV075_streaming"
-    assert json.loads(lock_m.read_text(encoding="utf-8"))["resolved_voice"] == "BV075_streaming"
+    assert res_male["resolved_voice"] == "vieneu-haidang"
+    assert json.loads(lock_m.read_text(encoding="utf-8"))["resolved_voice"] == "vieneu-haidang"
 
-    # Female first speaker (230 Hz) -> BV562_streaming
+    # Female first speaker (230 Hz) -> vieneu-trucly
     female_wav = _write_harmonic_speech_wav(tmp_path / "female.wav", 230.0, duration_s=1.0, sr=sr)
     res_female = full_pipeline.resolve_cloud_voice_choice(
         "auto",
@@ -100,9 +100,9 @@ def test_auto_voice_locks_male_female_and_never_jumps_past_first_speaker(tmp_pat
     assert res_female["detected_gender"] == "female"
     assert 220.0 <= res_female["median_f0"] <= 240.0
     assert res_female["confidence"] >= 0.70
-    assert res_female["resolved_voice"] == "BV562_streaming"
+    assert res_female["resolved_voice"] == "vieneu-trucly"
 
-    # Unvoiced noise on segment 1 must NOT jump to segment 2 (female/male), falls back safely to BV562_streaming
+    # Unvoiced noise on segment 1 must NOT jump to segment 2 (female/male), falls back safely to vieneu-trucly
     rng = np.random.default_rng(42)
     noise_then_male = np.concatenate([0.2 * rng.standard_normal(sr), gap, seg1_male]).astype(np.float32)
     noisy_wav = tmp_path / "noise_first.wav"
@@ -114,7 +114,7 @@ def test_auto_voice_locks_male_female_and_never_jumps_past_first_speaker(tmp_pat
         lock_path=tmp_path / "lock_fallback.json",
     )
     assert res_fallback["detected_gender"] == "unknown"
-    assert res_fallback["resolved_voice"] == "BV562_streaming"
+    assert res_fallback["resolved_voice"] == "vieneu-trucly"
     assert res_fallback["rule"] == "fallback_default_female_unknown_first_speaker"
 
 

@@ -245,7 +245,7 @@ class CloudJob:
     completed_at: Optional[float]
     result_path: Optional[str]
     error: Optional[str]
-    voice: str = "BV562_streaming"
+    voice: str = "auto"
     version: int = 1
     attempt: int = 0
     owner_id: Optional[str] = None
@@ -325,7 +325,7 @@ class CloudJobStore:
                         completed_at REAL,
                         result_path TEXT,
                         error TEXT,
-                        voice TEXT DEFAULT 'BV562_streaming',
+                        voice TEXT DEFAULT 'auto',
                         version INTEGER NOT NULL DEFAULT 1,
                         attempt INTEGER NOT NULL DEFAULT 0,
                         owner_id TEXT,
@@ -350,7 +350,7 @@ class CloudJobStore:
                     r[1] for r in db.execute("PRAGMA table_info(cloud_jobs)").fetchall()
                 }
                 migrations = {
-                    "voice": "TEXT DEFAULT 'BV562_streaming'",
+                    "voice": "TEXT DEFAULT 'auto'",
                     "version": "INTEGER NOT NULL DEFAULT 1",
                     "attempt": "INTEGER NOT NULL DEFAULT 0",
                     "owner_id": "TEXT",
@@ -767,7 +767,7 @@ class CloudJobStore:
         gpu_type: str = "T4",
         task_type: str = "full_pipeline",
         cu_estimated: float = 0.5,
-        voice: str = "BV562_streaming",
+        voice: str = "auto",
         *,
         cu_buffer: Optional[float] = None,
         idempotency_key: Optional[str] = None,
@@ -869,7 +869,7 @@ class CloudJobStore:
         gpu_type: str = "T4",
         task_type: str = "full_pipeline",
         cu_estimated: float = 0.5,
-        voice: str = "BV562_streaming",
+        voice: str = "auto",
         *,
         cu_buffer: Optional[float] = None,
         idempotency_key: Optional[str] = None,
@@ -1255,8 +1255,10 @@ class CloudJobStore:
                 db.execute(
                     """
                     UPDATE cloud_cost_ledger
-                    SET status = CASE WHEN status = 'reserved' THEN 'active' ELSE status END,
+                    SET status = CASE WHEN status IN ('reserved', 'active') THEN 'active' ELSE status END,
+                        cleanup_verified = 0,
                         usage_started_at = ?,
+                        usage_ended_at = NULL,
                         updated_at = ?
                     WHERE job_id = ? AND attempt = ?
                     """,
@@ -3421,7 +3423,7 @@ class CloudJobStore:
             completed_at=row["completed_at"],
             result_path=row["result_path"],
             error=row["error"],
-            voice=row["voice"] if "voice" in keys else "BV562_streaming",
+            voice=row["voice"] if "voice" in keys else "auto",
             version=int(row["version"] or 1) if "version" in keys else 1,
             attempt=int(row["attempt"] or 0) if "attempt" in keys else 0,
             owner_id=row["owner_id"] if "owner_id" in keys else None,

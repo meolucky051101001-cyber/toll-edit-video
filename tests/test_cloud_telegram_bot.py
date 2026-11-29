@@ -117,7 +117,11 @@ def test_commands_gpu_voice_budget_and_tpu_rejection(monkeypatch, tmp_path):
     for accelerator in ("CPU", "V5E1", "V6E1"):
         with pytest.raises(cloud_security.CloudValidationError, match="CUDA"):
             validate_cloud_bot_gpu(accelerator)
-    assert resolve_voice_choice("nam") == "BV075_streaming"
+    assert resolve_voice_choice("nam") == "vieneu-haidang"
+    assert resolve_voice_choice("haidang") == "vieneu-haidang"
+    assert resolve_voice_choice("nu") == "vieneu-trucly"
+    assert resolve_voice_choice("trucly") == "vieneu-trucly"
+    assert resolve_voice_choice("bv075") == "BV075_streaming"
 
     async def exercise():
         upd, replies, _ = _make_update(user_id=501)
