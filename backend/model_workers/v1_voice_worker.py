@@ -5,6 +5,13 @@ import os
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if (len(sys.argv) > 4 and sys.argv[4] in ("vieneu", "vie-tts")) or (
+    len(sys.argv) > 7 and sys.argv[7] not in ("", "None", "null")
+):
+    try:
+        import torch  # noqa: F401
+    except Exception:
+        pass
 import srt
 from ai.voice_cloning import generate_dubbing_audio
 

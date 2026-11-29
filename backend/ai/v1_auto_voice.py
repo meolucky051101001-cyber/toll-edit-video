@@ -832,9 +832,15 @@ def get_locked_voice(
                 if not saved_hash and not expected_job_id:
                     return None
 
-            if data.get("voice_source") == "vieneu":
-                logger.info("Voice source 'vieneu' không khả dụng trong Tool V1; bỏ qua snapshot cũ để chọn lại giọng hợp lệ.")
-                return None
+            if data.get("voice_source") in ("vieneu", "vie-tts"):
+                try:
+                    from .vieneu_tts_service import is_vieneu_package_available
+                    vieneu_ready = is_vieneu_package_available()
+                except Exception:
+                    vieneu_ready = False
+                if not vieneu_ready:
+                    logger.info("Voice source 'vieneu' không khả dụng trong Tool V1; bỏ qua snapshot cũ để chọn lại giọng hợp lệ.")
+                    return None
 
             return data
         except Exception as e:

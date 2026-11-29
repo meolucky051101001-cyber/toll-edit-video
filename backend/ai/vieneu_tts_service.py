@@ -12,6 +12,7 @@ import asyncio
 import importlib.util
 import logging
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -22,6 +23,8 @@ logger = logging.getLogger(__name__)
 _vieneu_instance: Optional[Any] = None
 _vieneu_lock = threading.Lock()
 
+CAPCUT_BACKUP_VOICE = "BV562_streaming"
+
 # Curated voice catalog for Tool V1 Dashboard, Bot & Pipeline
 VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
     {
@@ -31,7 +34,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Hải Đăng",
         "gender": "male",
         "region": "Bắc",
-        "fallback_capcut": "BV075_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Bắc · Phong cách tự nhiên, truyền cảm",
     },
     {
@@ -41,7 +44,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Mai Anh",
         "gender": "female",
         "region": "Bắc",
-        "fallback_capcut": "BV562_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Bắc · Phong cách tin tức, sắc sảo",
     },
     {
@@ -51,7 +54,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Trúc Ly",
         "gender": "female",
         "region": "Bắc",
-        "fallback_capcut": "BV421_vivn_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Bắc · Phong cách tự nhiên, dịu dàng",
     },
     {
@@ -61,7 +64,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Thiện Minh",
         "gender": "male",
         "region": "Bắc",
-        "fallback_capcut": "multi_male_felipe_uranus_bigtts",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Bắc · Phong cách kể chuyện, kịch tính",
     },
     {
@@ -71,7 +74,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Thùy Dung",
         "gender": "female",
         "region": "Nam",
-        "fallback_capcut": "BV074_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Nam · Phong cách tin tức, phóng sự",
     },
     {
@@ -81,7 +84,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Adam bựa",
         "gender": "male",
         "region": "Bắc",
-        "fallback_capcut": "BV075_streaming_vibrato_dsp",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Bắc · Phong cách tự nhiên, dí dỏm",
     },
     {
@@ -91,7 +94,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Thái Sơn",
         "gender": "male",
         "region": "Nam",
-        "fallback_capcut": "BV008_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Nam · Phong cách kể chuyện, review phim",
     },
     {
@@ -101,7 +104,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Phạm Tuyên",
         "gender": "male",
         "region": "Bắc",
-        "fallback_capcut": "multi_male_felipe_uranus_bigtts",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Bắc · Phong cách tự nhiên, trầm ấm",
     },
     {
@@ -111,7 +114,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Ngọc Huyền",
         "gender": "female",
         "region": "Bắc",
-        "fallback_capcut": "BV562_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Bắc · Giọng đọc tự nhiên, cuốn hút",
     },
     {
@@ -121,7 +124,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Ngọc Trân",
         "gender": "female",
         "region": "Trung",
-        "fallback_capcut": "vi_female_huong",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Trung · Phong cách tự nhiên mộc mạc",
     },
     {
@@ -131,7 +134,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Quang Sơn",
         "gender": "male",
         "region": "Trung",
-        "fallback_capcut": "BV075_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Trung · Phong cách tự nhiên, chân chất",
     },
     {
@@ -141,7 +144,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Mỹ Duyên",
         "gender": "female",
         "region": "Nam",
-        "fallback_capcut": "multi_female_yangguangnv_uranus_bigtts",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Nam · Phong cách đọc truyện truyền cảm",
     },
     {
@@ -151,7 +154,7 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Quỳnh Anh",
         "gender": "female",
         "region": "Bắc",
-        "fallback_capcut": "BV562_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nữ · Bắc · Phong cách đọc truyện, tâm sự",
     },
     {
@@ -161,8 +164,118 @@ VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
         "param": "Thanh Bình",
         "gender": "male",
         "region": "Bắc",
-        "fallback_capcut": "BV007_streaming",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
         "description": "Nam · Bắc · Phong cách kể chuyện chậm rãi",
+    },
+    {
+        "id": "vieneu-thientamduc",
+        "label": "VieNeu · Thiền Tâm Đức (Nam Bắc Kể chuyện 48k)",
+        "source": "vieneu",
+        "param": "Thiền Tâm Đức",
+        "gender": "male",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Bắc · Phong cách kể chuyện",
+    },
+    {
+        "id": "vieneu-minhduc",
+        "label": "VieNeu · Minh Đức (Nam Bắc Tin tức 48k)",
+        "source": "vieneu",
+        "param": "Minh Đức",
+        "gender": "male",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Bắc · Phong cách tin tức",
+    },
+    {
+        "id": "vieneu-xuanvinh",
+        "label": "VieNeu · Xuân Vĩnh (Nam Bắc Tự nhiên 48k)",
+        "source": "vieneu",
+        "param": "Xuân Vĩnh",
+        "gender": "male",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Bắc · Phong cách tự nhiên",
+    },
+    {
+        "id": "vieneu-quoctuan",
+        "label": "VieNeu · Quốc Tuấn (Nam Bắc Tự nhiên 48k)",
+        "source": "vieneu",
+        "param": "Quốc Tuấn",
+        "gender": "male",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Bắc · Phong cách tự nhiên",
+    },
+    {
+        "id": "vieneu-adam",
+        "label": "VieNeu · Adam (Nam Miền Nam Tự nhiên 48k)",
+        "source": "vieneu",
+        "param": "Adam",
+        "gender": "male",
+        "region": "Nam",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Nam · Giọng đọc tự nhiên",
+    },
+    {
+        "id": "vieneu-minhtriet",
+        "label": "VieNeu · Minh Triết (Nam Miền Nam Tin tức 48k)",
+        "source": "vieneu",
+        "param": "Minh Triết",
+        "gender": "male",
+        "region": "Nam",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Nam · Phong cách tin tức",
+    },
+    {
+        "id": "vieneu-ductri",
+        "label": "VieNeu · Đức Trí (Nam Miền Nam Đọc truyện 48k)",
+        "source": "vieneu",
+        "param": "Đức Trí",
+        "gender": "male",
+        "region": "Nam",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nam · Nam · Phong cách đọc truyện",
+    },
+    {
+        "id": "vieneu-ngoclinh",
+        "label": "VieNeu · Ngọc Linh (Nữ Bắc Kể chuyện 48k)",
+        "source": "vieneu",
+        "param": "Ngọc Linh",
+        "gender": "female",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nữ · Bắc · Phong cách kể chuyện",
+    },
+    {
+        "id": "vieneu-doantrang",
+        "label": "VieNeu · Đoan Trang (Nữ Bắc Tự nhiên 48k)",
+        "source": "vieneu",
+        "param": "Đoan Trang",
+        "gender": "female",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nữ · Bắc · Phong cách tự nhiên",
+    },
+    {
+        "id": "vieneu-thucdoan",
+        "label": "VieNeu · Thục Đoan (Nữ Miền Nam Kể chuyện 48k)",
+        "source": "vieneu",
+        "param": "Thục Đoan",
+        "gender": "female",
+        "region": "Nam",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nữ · Nam · Phong cách kể chuyện",
+    },
+    {
+        "id": "vieneu-kimthanh",
+        "label": "VieNeu · Kim Thanh (Nữ Miền Nam Đọc truyện 48k)",
+        "source": "vieneu",
+        "param": "Kim Thanh",
+        "gender": "female",
+        "region": "Nam",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nữ · Nam · Phong cách đọc truyện",
     },
 ]
 
@@ -192,7 +305,13 @@ def get_vieneu_tts_instance() -> Any:
             if _vieneu_instance is None:
                 if not is_vieneu_package_available():
                     raise RuntimeError("Gói Python vieneu chưa được cài đặt trong môi trường này")
+                ct2_loaded_before_torch = "ctranslate2" in sys.modules and "torch" not in sys.modules
                 import vieneu
+                if ct2_loaded_before_torch and "torch" in sys.modules:
+                    try:
+                        sys.modules["torch"].backends.cudnn.enabled = False
+                    except Exception:
+                        pass
                 logger.info("⏳ Đang khởi tạo VieNeu-TTS v3 Turbo engine (GPU/CUDA)...")
                 _vieneu_instance = vieneu.Vieneu(mode="v3turbo")
                 logger.info("✅ VieNeu-TTS v3 Turbo engine đã sẵn sàng!")
@@ -263,11 +382,7 @@ def generate_tts_vieneu_sync(
             logger.warning("VieNeu infer gặp lỗi (%s), chuyển sang CapCut TTS fallback: %s", voice, vieneu_err)
 
     # Chuyển tiếp mượt mà sang CapCut TTS tương ứng
-    fallback_voice = "BV562_streaming"
-    if meta and meta.get("fallback_capcut"):
-        fallback_voice = meta["fallback_capcut"]
-    elif meta and meta.get("gender") == "male":
-        fallback_voice = "BV075_streaming"
+    fallback_voice = (meta.get("fallback_capcut") if meta else None) or "BV562_streaming"
 
     from .voice_cloning import _run_capcut_tts
     _run_capcut_tts(clean_text, str(out_file), voice=fallback_voice)

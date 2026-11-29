@@ -2988,7 +2988,7 @@ details.adv-settings-details[open] > summary::after {
               <button type="button" class="btn-capcut-tool btn-capcut-icon" id="btnToolbarPreviewVoice" onclick="toggleToolbarVoicePreview()" title="Nghe thử giọng đang chọn" style="height: 24px; width: 24px; min-width: 24px; background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.3); color: #38bdf8;">
                 <span id="toolbarPreviewIcon">▶</span>
               </button>
-              <button type="button" class="btn-capcut-tool btn-capcut-icon" id="btnOpenVoiceModal" onclick="openVoiceSelectorModal()" title="Mở thư viện 28 giọng đọc (tìm kiếm, lọc Nam/Nữ, nghe thử)" style="height: 24px; width: 24px; min-width: 24px; background: rgba(148,163,184,0.1); border-color: rgba(148,163,184,0.28); color: #cbd5e1;">📚</button>
+              <button type="button" class="btn-capcut-tool btn-capcut-icon" id="btnOpenVoiceModal" onclick="openVoiceSelectorModal()" title="Mở thư viện 39 giọng đọc (tìm kiếm, lọc Nam/Nữ, nghe thử)" style="height: 24px; width: 24px; min-width: 24px; background: rgba(148,163,184,0.1); border-color: rgba(148,163,184,0.28); color: #cbd5e1;">📚</button>
               <button type="button" class="btn-capcut-tool" id="btnManualTts" onclick="manualGenerateTts()" title="Tạo bản lồng tiếng từ phụ đề bằng giọng đang chọn" style="padding: 2px 7px; height: 24px; background: linear-gradient(135deg, #0284c7, #0369a1); border: 1px solid #38bdf8; color: #ffffff; font-weight: 700;">
                 <span>🗣️</span><span>Tạo Giọng</span>
               </button>
@@ -4178,7 +4178,7 @@ details.adv-settings-details[open] > summary::after {
 
       <!-- P9: PANEL CHỌN GIỌNG ĐỌC AI (CapCut TTS / Vie-TTS / Microsoft) -->
       <div class="panel-content" id="tabVoicePicker" style="display: none; flex-direction: column; gap: 12px;">
-        <div style="font-size: 11.5px; color: #94a3b8; line-height: 1.6;">Chọn giọng đọc AI cho lồng tiếng — <b>28 giọng</b> từ CapCut TTS, Vie-TTS và Microsoft. Cấu hình áp dụng cho lần chạy lồng tiếng tiếp theo.</div>
+        <div style="font-size: 11.5px; color: #94a3b8; line-height: 1.6;">Chọn giọng đọc AI cho lồng tiếng — <b>39 giọng</b> từ CapCut TTS, Vie-TTS và Microsoft. Cấu hình áp dụng cho lần chạy lồng tiếng tiếp theo.</div>
 
         <div>
           <div class="export-section-title" style="font-size: 11px;">Chế độ giọng đọc</div>
@@ -10854,7 +10854,7 @@ details.adv-settings-details[open] > summary::after {
     </div>
   </div>
 
-  <!-- MODAL THƯ VIỆN 28 GIỌNG ĐỌC AI (CapCut, Vie-TTS, Microsoft Edge) -->
+  <!-- MODAL THƯ VIỆN 39 GIỌNG ĐỌC AI (CapCut, Vie-TTS, Microsoft Edge) -->
   <div id="voiceSelectorModal" style="display: none; position: fixed; inset: 0; z-index: 10001; background: rgba(2, 6, 23, 0.85); align-items: center; justify-content: center; backdrop-filter: blur(4px);" onclick="if (event.target === this) closeVoiceSelectorModal()">
     <div style="background: #0f172a; border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 14px; padding: 22px 24px; width: min(880px, 94vw); max-height: 88vh; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 25px 70px rgba(0,0,0,0.75);">
       
@@ -10863,7 +10863,7 @@ details.adv-settings-details[open] > summary::after {
         <div style="display: flex; align-items: center; gap: 10px;">
           <span style="font-size: 24px;">🎙️</span>
           <div>
-            <div style="font-size: 16px; font-weight: 800; color: #f8fafc; letter-spacing: 0.3px;">Thư Viện Giọng Đọc AI (<span id="voiceModalCount">28</span> giọng)</div>
+            <div style="font-size: 16px; font-weight: 800; color: #f8fafc; letter-spacing: 0.3px;">Thư Viện Giọng Đọc AI (<span id="voiceModalCount">39</span> giọng)</div>
             <div style="font-size: 11.5px; color: #94a3b8;">Chọn giọng đọc để lồng tiếng cho video. Nghe thử mẫu âm thanh trước khi quyết định.</div>
           </div>
         </div>
@@ -10882,9 +10882,9 @@ details.adv-settings-details[open] > summary::after {
           <!-- Provider filters -->
           <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
             <span style="font-size: 11px; color: #94a3b8; font-weight: 600; margin-right: 2px;">Nguồn:</span>
-            <button type="button" class="export-pill voice-filter-provider active" data-provider="all" onclick="setVoiceFilterProvider('all', this)">Tất cả (28)</button>
+            <button type="button" class="export-pill voice-filter-provider active" data-provider="all" onclick="setVoiceFilterProvider('all', this)">Tất cả (39)</button>
             <button type="button" class="export-pill voice-filter-provider" data-provider="capcut" onclick="setVoiceFilterProvider('capcut', this)">🎙️ CapCut (12)</button>
-            <button type="button" class="export-pill voice-filter-provider" data-provider="vieneu" onclick="setVoiceFilterProvider('vieneu', this)">🇻🇳 Vie-TTS 48k (14)</button>
+            <button type="button" class="export-pill voice-filter-provider" data-provider="vieneu" onclick="setVoiceFilterProvider('vieneu', this)">🇻🇳 Vie-TTS 48k (25)</button>
             <button type="button" class="export-pill voice-filter-provider" data-provider="edge" onclick="setVoiceFilterProvider('edge', this)">🌐 Edge (2)</button>
           </div>
 
