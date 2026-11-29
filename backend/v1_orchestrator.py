@@ -1295,12 +1295,17 @@ class V1Orchestrator:
                     job_tracker.record_voice_info(v_label, speaker_lock="CAM++ 512-D" if _has_spk_lock else "")
                 except Exception:
                     pass
-                await c.notify(stage_id, 6, 75.0, f"🗣️ Bước 6/9: Lồng tiếng AI CapCut ({v_label}, 6 luồng)...", {"voice": v_label})
+                uses_local_gpu_tts = v_source in ("vieneu", "vie-tts") or any(
+                    isinstance(info, dict) and info.get("source") in ("vieneu", "vie-tts")
+                    for info in (seg_voices or {}).values()
+                )
+                tts_engine_name = "VieNeu 48k" if uses_local_gpu_tts else "CapCut"
+                await c.notify(stage_id, 6, 75.0, f"🗣️ Bước 6/9: Lồng tiếng AI {tts_engine_name} ({v_label}, 6 luồng)...", {"voice": v_label})
                 c.check_stop()
 
                 gemini_key = c.overrides.get("api_key") or os.getenv("GEMINI_API_KEY", "")
-                dubbing_audio_files = await c.run_stage(
-                    generate_dubbing_audio_isolated(
+                def _run_tts():
+                    return generate_dubbing_audio_isolated(
                         translated_segments,
                         str(dubbing_dir),
                         voice_source=v_source,
@@ -1314,9 +1319,13 @@ class V1Orchestrator:
                         max_natural_speed=c.effective_cfg["feature_flags"]["V1_MAX_NATURAL_SPEED"],
                         timeout_s=t_out,
                         script_mode=v1_script_mode,
-                    ),
-                    timeout=t_out
-                )
+                    )
+                if uses_local_gpu_tts:
+                    from v1_gpu_gatekeeper import async_gpu_gatekeeper
+                    async with async_gpu_gatekeeper("ai_tts", timeout_seconds=t_out, min_free_mb=1200.0, check_stop=c.check_stop):
+                        dubbing_audio_files = await c.run_stage(_run_tts(), timeout=t_out)
+                else:
+                    dubbing_audio_files = await c.run_stage(_run_tts(), timeout=t_out)
 
                 if len(dubbing_audio_files) != len(translated_segments) or not dubbing_audio_files:
                     raise RuntimeError("TTS returned incomplete segment audio; checkpoint retained for retry.")

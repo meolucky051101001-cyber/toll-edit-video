@@ -82,7 +82,7 @@ Quy tắc dependency:
 Nguồn sự thật: `backend/voice_selection.py` (`DEFAULT_CATALOG`), lưu lựa chọn tại `workspace/bot_system/control/voice_selection.json`.
 
 - **12 giọng CapCut TTS** — mặc định `capcut-BV562_streaming` (Mai, nữ chuẩn); có `capcut-BV075_streaming` (nam trẻ) và các giọng nam/nữ khác.
-- **14 giọng Vie-TTS (48 kHz)** — Hải Đăng, Mai Anh, Trúc Ly, Thiện Minh, Thùy Dung, Adam Bựa, Thái Sơn, Phạm Tuyên, Ngọc Huyền, Ngọc Trân, Quang Sơn, Mỹ Duyên, Quỳnh Anh, Thanh Bình.
+- **25 giọng Vie-TTS (48 kHz)** — Hải Đăng, Mai Anh, Trúc Ly, Thiện Minh, Thùy Dung, Adam Bựa, Thái Sơn, Phạm Tuyên, Ngọc Huyền, Ngọc Trân, Quang Sơn, Mỹ Duyên, Quỳnh Anh, Thanh Bình, Thiền Tâm Đức, Minh Đức, Xuân Vĩnh, Quốc Tuấn, Adam, Minh Triết, Đức Trí, Ngọc Linh, Đoan Trang, Thục Đoan, Kim Thanh. Khi VieNeu lỗi, mọi giọng Vie-TTS đều dự phòng bằng CapCut Mai (`BV562_streaming`).
 - **2 giọng Microsoft Edge TTS** — Hoài My, Nam Minh (dự phòng).
 
 RVC và giọng `chi-mai` đã bị gỡ; mã cũ được tự động ánh xạ sang CapCut Mai. Chọn và nghe thử giọng tại Tool Control 8090.

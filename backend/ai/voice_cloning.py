@@ -126,12 +126,21 @@ def _run_capcut_tts_once(
     client = _get_capcut_client()
     
     res = client.create_tts_task(texts=text, voice=voice)
-    task_id = res["data"]["tasks"][0]["id"]
-    token = res["data"]["tasks"][0]["token"]
+    create_tasks = (res.get("data") or {}).get("tasks") or [] if isinstance(res, dict) else []
+    if not create_tasks:
+        ret_code = res.get("ret") if isinstance(res, dict) else None
+        errmsg = res.get("errmsg") if isinstance(res, dict) else res
+        raise RuntimeError(f"CapCut create_tts_task failed (ret={ret_code}): {errmsg}")
+    task_id = create_tasks[0]["id"]
+    token = create_tasks[0]["token"]
     
     deadline = time.monotonic() + 60.0
+    rate_limit_hits = 0
     while time.monotonic() < deadline:
-        delay = min(max(0.0, float(poll_interval)), max(0.0, deadline - time.monotonic()))
+        step = max(0.0, float(poll_interval))
+        if rate_limit_hits > 0:
+            step = max(step, min(4.0, 1.5 + 0.5 * rate_limit_hits))
+        delay = min(step, max(0.0, deadline - time.monotonic()))
         if cancel is None:
             time.sleep(delay)
         elif cancel.wait(delay):
@@ -139,9 +148,15 @@ def _run_capcut_tts_once(
         if time.monotonic() >= deadline:
             break
         query_res = client.query_tts_task(task_id, token)
-        status = query_res["data"]["tasks"][0]["status"]
+        ret_code = str(query_res.get("ret", "0")) if isinstance(query_res, dict) else ""
+        query_tasks = (query_res.get("data") or {}).get("tasks") or [] if isinstance(query_res, dict) else []
+        if ret_code == "3100" or not query_tasks:
+            rate_limit_hits += 1
+            continue
+        rate_limit_hits = 0
+        status = query_tasks[0].get("status")
         if status in ("success", "succeed"):
-            payload = json.loads(query_res["data"]["tasks"][0]["payload"])
+            payload = json.loads(query_tasks[0]["payload"])
             speech_url = payload["audio_subtitles"][0]["speech_url"]
             r = client.session.get(speech_url, timeout=30)
             r.raise_for_status()
@@ -162,7 +177,7 @@ def _run_capcut_tts(
     voice="BV562_streaming",
     attempts=3,
     retry_delays=(1.5, 3.0),
-    poll_interval=0.5,
+    poll_interval=2.0,
 ):
     import time
 

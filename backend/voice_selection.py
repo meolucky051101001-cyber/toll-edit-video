@@ -66,6 +66,17 @@ DEFAULT_CATALOG = [
     {"id": "vieneu-myduyen", "label": "Vie-TTS · Mỹ Duyên (Nữ Nam Đọc truyện 48k)", "source": "vieneu", "param": "Mỹ Duyên"},
     {"id": "vieneu-quynhanh", "label": "Vie-TTS · Quỳnh Anh (Nữ Bắc Đọc truyện 48k)", "source": "vieneu", "param": "Quỳnh Anh"},
     {"id": "vieneu-thanhbinh", "label": "Vie-TTS · Thanh Bình (Nam Kể chuyện 48k)", "source": "vieneu", "param": "Thanh Bình"},
+    {"id": "vieneu-thientamduc", "label": "Vie-TTS · Thiền Tâm Đức (Nam Bắc Kể chuyện 48k)", "source": "vieneu", "param": "Thiền Tâm Đức"},
+    {"id": "vieneu-minhduc", "label": "Vie-TTS · Minh Đức (Nam Bắc Tin tức 48k)", "source": "vieneu", "param": "Minh Đức"},
+    {"id": "vieneu-xuanvinh", "label": "Vie-TTS · Xuân Vĩnh (Nam Bắc Tự nhiên 48k)", "source": "vieneu", "param": "Xuân Vĩnh"},
+    {"id": "vieneu-quoctuan", "label": "Vie-TTS · Quốc Tuấn (Nam Bắc Tự nhiên 48k)", "source": "vieneu", "param": "Quốc Tuấn"},
+    {"id": "vieneu-adam", "label": "Vie-TTS · Adam (Nam Miền Nam Tự nhiên 48k)", "source": "vieneu", "param": "Adam"},
+    {"id": "vieneu-minhtriet", "label": "Vie-TTS · Minh Triết (Nam Miền Nam Tin tức 48k)", "source": "vieneu", "param": "Minh Triết"},
+    {"id": "vieneu-ductri", "label": "Vie-TTS · Đức Trí (Nam Miền Nam Đọc truyện 48k)", "source": "vieneu", "param": "Đức Trí"},
+    {"id": "vieneu-ngoclinh", "label": "Vie-TTS · Ngọc Linh (Nữ Bắc Kể chuyện 48k)", "source": "vieneu", "param": "Ngọc Linh"},
+    {"id": "vieneu-doantrang", "label": "Vie-TTS · Đoan Trang (Nữ Bắc Tự nhiên 48k)", "source": "vieneu", "param": "Đoan Trang"},
+    {"id": "vieneu-thucdoan", "label": "Vie-TTS · Thục Đoan (Nữ Miền Nam Kể chuyện 48k)", "source": "vieneu", "param": "Thục Đoan"},
+    {"id": "vieneu-kimthanh", "label": "Vie-TTS · Kim Thanh (Nữ Miền Nam Đọc truyện 48k)", "source": "vieneu", "param": "Kim Thanh"},
 
     # --- MICROSOFT EDGE TTS ---
     {"id": "microsoft-hoaimy", "label": "Microsoft · Hoài My (Nữ)", "source": "edge", "param": "vi-VN-HoaiMyNeural"},

@@ -35,7 +35,7 @@ Tool V1 vận hành một quy trình khép kín gồm 8 công đoạn liên hoà
 3. **Nhận dạng lời nói (ASR):** Mặc định dùng **Hybrid Faster-Whisper Large-v3 Turbo + SenseVoice-Small (CTC 60ms)**: Whisper cho ngữ nghĩa, SenseVoice căn timestamp chính xác ~60ms và lọc tạp âm nhạc nền. Có thể chọn riêng từng job: Whisper Turbo, SenseVoice-Small hoặc Paraformer-large-zh (tự fallback về Whisper khi gặp đa ngôn ngữ).
 4. **Nhận diện phụ đề gốc (OCR):** Quét khung hình bằng **PP-OCRv6 Tiny (phát hiện) + PP-OCRv5 Server (nhận dạng)** chạy ONNX CUDA, kết hợp thuật toán Smart Skip và cân bằng hình học phụ đề (OCR Geometry auto-heal) để xác định vị trí và thời gian phụ đề gốc cần che.
 5. **Dịch thuật AI theo ngữ cảnh:** Động cơ dịch đa kênh với cơ chế **Gemini Multi-key Failover Pool** (tự động đảo key dự phòng khi chạm quota/rate-limit), kết hợp prompt dịch tự nhiên, chuẩn văn phong Việt Nam.
-6. **Lồng tiếng & Căn nhịp đọc (TTS & Timing):** Tổng hợp giọng đọc tự nhiên (CapCut TTS đa luồng 6 worker chất lượng cao, Vie-TTS / VieNeu 14 giọng Bắc/Trung/Nam, Edge TTS dự phòng; loại bỏ hoàn toàn phụ thuộc model RVC nặng nề), kết hợp bộ giải thuật **Timing Solver & Speed Limiter (tối đa 1.45x)** chống méo tiếng hoặc nuốt chữ.
+6. **Lồng tiếng & Căn nhịp đọc (TTS & Timing):** Tổng hợp giọng đọc tự nhiên (CapCut TTS đa luồng 6 worker chất lượng cao, Vie-TTS / VieNeu 25 giọng Bắc/Trung/Nam, Edge TTS dự phòng; loại bỏ hoàn toàn phụ thuộc model RVC nặng nề), kết hợp bộ giải thuật **Timing Solver & Speed Limiter (tối đa 1.45x)** chống méo tiếng hoặc nuốt chữ.
 7. **Hòa âm thông minh (Audio Mixing):** Bộ trộn **Hierarchical Soft Ducking** tự động hạ nhạc nền khi có lời nói, nâng nhạc nền ở khoảng lặng và chuẩn hóa âm lượng theo chuẩn quốc tế **EBU R128 (-15 LUFS)**.
 8. **Render video tăng tốc phần cứng:** Xuất video chất lượng cao thông qua **FFmpeg NVENC H.264** (NVIDIA Hardware Encoder), che phụ đề cũ mượt mà và nhúng phụ đề mới.
 
@@ -51,7 +51,7 @@ Tool V1 quản lý các model tập trung qua `backend/v1_model_registry.py` và
 | **ASR** | Hybrid Faster-Whisper Large-v3 Turbo + SenseVoice-Small (CTC 60ms); tùy chọn: Whisper Turbo, SenseVoice-Small, Paraformer-large-zh | CUDA:0 (Faster-Whisper FP16 + SenseVoice ONNX INT8) | Whisper Large-v3 Turbo |
 | **OCR** | PP-OCRv6 Tiny Det + PP-OCRv5 Server Rec (ONNX) | ONNX Runtime CUDA (GPU:0) | Smart Skip / Reuse visual bbox |
 | **Dịch thuật** | Gemini Flash (Multi-key Pool) | HTTP REST đa key + cache phiên | Secondary API keys / Tiered fallback |
-| **TTS** | CapCut TTS (6-workers) & Vie-TTS (VieNeu 14 giọng) | Async streaming pooling & fallback tự động | Edge-TTS (4-workers) |
+| **TTS** | CapCut TTS (6-workers) & Vie-TTS (VieNeu 25 giọng) | Async streaming pooling & fallback tự động | Edge-TTS (4-workers) |
 | **Render** | FFmpeg NVENC H.264 | NVIDIA NVENC Hardware Video Encoder | NVENC preset fast (không có fallback CPU cho render chính; Studio export trong workflow_api có libx264). |
 
 ---

@@ -22,3 +22,9 @@
 ## Biến cấu hình mới (2026-11-22)
 - `V1_SPEECH_MAX_FOLLOW_DELAY_S` (mặc định 0.5, `0` = tắt): khi một câu TTS không vừa khung đọc, cho câu kế tiếp lùi tối đa chừng này giây (nén ≤ 1.5x) thay vì fail job.
 - `V1_FROZEN_CONFIG_RETENTION_DAYS` (mặc định 14, `0` = giữ hết): mỗi lần đóng băng cấu hình job sẽ xóa snapshot cũ hơn số ngày này khỏi `D:\workspace\control\job_frozen_configs.json`.
+
+## Giọng đọc (VieNeu / CapCut)
+- Auto Voice (`D:\workspace\control\v1_auto_voice.json`): Nam = `vieneu-haidang`, Nữ = `vieneu-trucly`; giọng thủ công mặc định (`voice_selection.json`) = `vieneu-trucly`. Mọi giọng VieNeu lỗi thì dự phòng CapCut Mai (`CAPCUT_BACKUP_VOICE` trong `ai/vieneu_tts_service.py`). Job đã đóng băng giữ giọng cũ (manifest + `job_frozen_configs.json` + `telegram_queue.json`); muốn chạy lại với giọng mới phải đặt lại 3 chỗ đó và xóa `voice_lock.json` của job.
+- Runtime VieNeu nằm trong `backend\venv` (`vieneu==3.8.5`, `sea-g2p`, `kaldi-native-fbank`, `gradio` để `pip check` sạch). `v1_voice_worker.py` phải `import torch` trước ctranslate2, nếu không worker chết `cudnnGetLibConfig error 127` (exit 3221226505).
+- Thêm/bớt giọng phải sửa đồng bộ: `D:\workspace\control\voice_catalog.json` (danh mục chạy thật, đọc lại mỗi request), `voice_selection.DEFAULT_CATALOG`, `ai/vieneu_tts_service.VIENEU_CURATED_VOICES`, 2 danh sách tĩnh trong `templates/dashboard.html`, số đếm trong `templates/workflow.html`; `tests/test_tts_provider_resilience.py` bắt lệch. Mẫu nghe thử mỗi giọng: `control\voice_checks\<id>.mp3|wav` + `control\voice_previews\<id>.mp4` (14s, ghép audio vào `sample_test_video.mp4`).
+- CapCut poll có thể trả `ret=3100 task rate limit` (data rỗng): `_run_capcut_tts_once` backoff và poll tiếp cùng task thay vì tạo task mới.
