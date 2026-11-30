@@ -783,6 +783,38 @@ def resolve_locked_voice(
     }
 
 
+def voice_lock_is_female(lock: Dict[str, Any]) -> bool:
+    gender = str(lock.get("detected_gender") or "").strip().lower()
+    if gender == "female":
+        return True
+    if gender in ("male", "dual"):
+        return False
+    if lock.get("voice_source") in ("vieneu", "vie-tts"):
+        from .vieneu_tts_service import get_vieneu_voice_metadata
+        meta = get_vieneu_voice_metadata(str(lock.get("voice_id") or lock.get("voice_param") or ""))
+        if meta:
+            return str(meta.get("gender") or "").lower() == "female"
+    return "nữ" in str(lock.get("voice_label") or "").lower()
+
+
+def female_output_dir_for_job(out_dir: str | Path) -> Optional[Path]:
+    try:
+        lock = json.loads((Path(out_dir) / VOICE_LOCK_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(lock, dict) or not voice_lock_is_female(lock):
+        return None
+    from config.env import env_str
+    raw = env_str("V1_FEMALE_OUTPUT_DIR", r"D:\Vẽ").strip()
+    if not raw:
+        return None
+    target = Path(raw)
+    if not target.is_dir():
+        logger.warning("V1_FEMALE_OUTPUT_DIR không tồn tại, dùng thư mục mặc định: %s", raw)
+        return None
+    return target
+
+
 def get_locked_voice(
     out_dir: str | Path,
     expected_video_hash: Optional[str] = None,
