@@ -383,6 +383,11 @@ async def generate_single_tts(segment, output_folder, voice_source, voice_param,
         text = normalize_text_for_tts(text)
     except Exception:
         pass
+    try:
+        from ai.v1_pronoun_policy import apply_voice_address_policy
+        text = apply_voice_address_policy(text, voice_source, voice_param)
+    except Exception as policy_err:
+        logger.debug("Voice address policy skipped: %s", policy_err)
 
     audio_filename = f"{segment.index}.mp3"
     audio_path = os.path.join(output_folder, audio_filename)
@@ -548,9 +553,15 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
             path = os.path.join(output_folder, f"{seg.index}.mp3")
             duration = read_voice_cache(path, key, seg.content.strip(), max_duration=hard_max)
             if duration is not None:
+                cached_content = seg.content.strip()
+                try:
+                    from ai.v1_pronoun_policy import apply_voice_address_policy
+                    cached_content = apply_voice_address_policy(cached_content, seg_source, seg_param)
+                except Exception as policy_err:
+                    logger.debug("Voice address policy skipped: %s", policy_err)
                 return dict(index=seg.index, path=path, start=seg.start.total_seconds(),
                             end=seg.start.total_seconds() + duration, actual_audio_duration=duration,
-                            content=seg.content.strip())
+                            content=cached_content)
             
             result = None
             for attempt in range(4):

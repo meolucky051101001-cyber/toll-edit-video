@@ -6,7 +6,7 @@ File này được sinh tự động bởi `python scripts/gen_env_docs.py`. Kh�
 Cột *Mặc định* là giá trị viết trong code. Nhiều giá trị nghĩa là các module dùng
 mặc định khác nhau cho cùng một biến; nên xem lại những dòng đó.
 
-Tổng: 225 biến.
+Tổng: 230 biến.
 
 | Biến | Mặc định | Nơi đọc |
 |---|---|---|
@@ -177,11 +177,13 @@ Tổng: 225 biến.
 | `V1_DELOGO_MODE` | — | `backend/cloud/cloud_orchestrator.py`, `backend/v1_orchestrator.py` |
 | `V1_DEMUCS_MODEL` | — | `backend/ai/v1_model_policy.py` |
 | `V1_EDGE_WORKERS` | `4` | `backend/ai/voice_cloning.py` |
+| `V1_FEMALE_OUTPUT_DIR` | `D:\Vẽ` | `backend/ai/v1_auto_voice.py` |
 | `V1_FROZEN_CONFIG_RETENTION_DAYS` | `14` | `backend/job_config_service.py` |
 | `V1_GEMINI_VISION_DOMAIN_CLASSIFY` | `0` | `backend/ai/translation.py` |
 | `V1_GPU_LOCALIZED_BLUR` | `True` | `backend/v1_gpu_subtitle_blur.py` |
 | `V1_HANDOFF_ALLOWED_DIRS` | — | `backend/handoff_api.py` |
 | `V1_KEEP_WARM_EVICT_BELOW_MB` | `4000` | `backend/v1_gpu_gatekeeper.py` |
+| `V1_MALE_VOICE_USE_BAN` | `True` | `backend/ai/v1_pronoun_policy.py` |
 | `V1_MAX_NATURAL_SPEED` | `(tính lúc chạy)` | `backend/v1_speech_guard.py` |
 | `V1_MAX_VIDEO_DURATION_MINUTES` | `60.0` | `backend/v1_video_router.py` |
 | `V1_MEDIUM_MAX_SECONDS` | `420.0` | `backend/v1_video_router.py` |
@@ -225,6 +227,9 @@ Tổng: 225 biến.
 | `V1_TELEGRAM_PREFETCH_DEPTH` | `1` | `backend/telegram_bot.py` |
 | `V1_TRANSLATION_MEANING_POLICY` | `warn` | `backend/ai/v1_translation_meaning.py` |
 | `V1_TTS_WORKERS` | `6` | `backend/ai/voice_cloning.py`, `backend/main.py` |
+| `V1_VIENEU_COMMA_PAUSE_S` | `0.3` | `backend/ai/vieneu_tts_service.py` |
+| `V1_VIENEU_PUNCT_PAUSES` | `True` | `backend/ai/vieneu_tts_service.py` |
+| `V1_VIENEU_SENTENCE_PAUSE_S` | `0.4` | `backend/ai/vieneu_tts_service.py` |
 | `V1_VISUAL_OCR_MAX_SAMPLES` | `20000` | `backend/ocr_utils.py` |
 | `V1_VOICE_DIALOGUE_MODE` | — | `backend/ai/v1_auto_voice.py` |
 | `V1_WHISPER_BEAM_SIZE` | `2` | `backend/ai/transcription.py` |

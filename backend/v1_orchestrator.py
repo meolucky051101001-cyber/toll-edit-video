@@ -1666,6 +1666,11 @@ class V1Orchestrator:
         effective_delivery = c.delivery_path
         if not effective_delivery:
             default_out_dir = os.getenv("AUTODUB_OUTPUT_DIR", "D:\\banve")
+            from ai.v1_auto_voice import female_output_dir_for_job
+            female_out_dir = female_output_dir_for_job(c.out_dir)
+            if female_out_dir:
+                logger.info("[DELIVERY_GUARD] Video giong nu, xuat vao thu muc: %s", female_out_dir)
+                default_out_dir = str(female_out_dir)
             if default_out_dir and os.path.isdir(default_out_dir):
                 effective_delivery = Path(default_out_dir) / f"Dubbed_{c.base_name}.mp4"
 

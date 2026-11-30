@@ -27,9 +27,17 @@ def voice_cache_key(segment, voice_source, voice_param, max_duration=None):
         content = normalize_text_for_tts(content)
     except Exception:
         pass
+    try:
+        from ai.v1_pronoun_policy import apply_voice_address_policy
+        content = apply_voice_address_policy(content, voice_source, voice_param)
+    except Exception:
+        pass
     from v1_speech_guard import natural_speed_limit
     raw = [CACHE_KEY_VERSION, content, voice_source, str(voice_param), fingerprint, target_dur,
            natural_speed_limit()]
+    if voice_source in ("vieneu", "vie-tts"):
+        from ai.vieneu_tts_service import vieneu_prosody_signature
+        raw.append(vieneu_prosody_signature())
     return hashlib.sha256(json.dumps(raw, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 def is_valid_audio(audio_path: str | Path, min_duration: float = 0.15) -> bool:

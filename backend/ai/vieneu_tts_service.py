@@ -11,11 +11,12 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
+import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +25,10 @@ _vieneu_instance: Optional[Any] = None
 _vieneu_lock = threading.Lock()
 
 CAPCUT_BACKUP_VOICE = "BV562_streaming"
+
+VIENEU_PAUSE_PROFILE = "punct-v1"
+VIENEU_MIN_CLAUSE_WORDS = 2
+_CLAUSE_BREAK_RE = re.compile(r"([,;:]|[.!?…]+)(?=\s+\S)")
 
 # Curated voice catalog for Tool V1 Dashboard, Bot & Pipeline
 VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
@@ -318,6 +323,92 @@ def get_vieneu_tts_instance() -> Any:
     return _vieneu_instance
 
 
+def split_punctuation_clauses(text: str) -> List[Tuple[str, Optional[str]]]:
+    parts: List[Tuple[str, Optional[str]]] = []
+    start = 0
+    for m in _CLAUSE_BREAK_RE.finditer(text):
+        gap = "sentence" if m.group(1)[0] in ".!?…" else "minor"
+        parts.append((text[start:m.end()].strip(), gap))
+        start = m.end()
+    parts.append((text[start:].strip(), None))
+    parts = [(clause, gap) for clause, gap in parts if clause]
+    merged: List[Tuple[str, Optional[str]]] = []
+    for clause, gap in parts:
+        if merged and len(merged[-1][0].split()) < VIENEU_MIN_CLAUSE_WORDS:
+            clause = merged.pop()[0] + " " + clause
+        merged.append((clause, gap))
+    if len(merged) > 1 and len(merged[-1][0].split()) < VIENEU_MIN_CLAUSE_WORDS:
+        clause, gap = merged.pop()
+        merged[-1] = (merged[-1][0] + " " + clause, gap)
+    return merged
+
+
+def vieneu_pause_seconds() -> Dict[str, float]:
+    from config.env import env_float
+
+    def clamp(value: float) -> float:
+        return min(1.5, max(0.0, value))
+
+    return {
+        "minor": clamp(env_float("V1_VIENEU_COMMA_PAUSE_S", 0.30)),
+        "sentence": clamp(env_float("V1_VIENEU_SENTENCE_PAUSE_S", 0.40)),
+    }
+
+
+def vieneu_prosody_signature() -> list:
+    from config.env import env_flag
+
+    if not env_flag("V1_VIENEU_PUNCT_PAUSES", True):
+        return ["off"]
+    pauses = vieneu_pause_seconds()
+    return [VIENEU_PAUSE_PROFILE, pauses["minor"], pauses["sentence"]]
+
+
+def _edge_silence(wav: Any, sr: int, thresh_db: float = -45.0, win_s: float = 0.01) -> Tuple[int, int]:
+    import numpy as np
+
+    n = int(wav.size)
+    win = max(1, int(sr * win_s))
+    count = n // win
+    if count == 0:
+        return n, 0
+    env = np.abs(wav[: count * win].astype(np.float32)).reshape(count, win).mean(axis=1)
+    voiced = np.flatnonzero(env > 10 ** (thresh_db / 20.0))
+    if voiced.size == 0:
+        return n, 0
+    lead = int(voiced[0]) * win
+    tail = n - min(n, (int(voiced[-1]) + 1) * win)
+    return lead, tail
+
+
+def join_clauses_with_pauses(wavs: List[Any], gaps: List[Optional[str]], sample_rate: int, edge_keep_s: float = 0.02) -> Any:
+    import numpy as np
+
+    pauses = vieneu_pause_seconds()
+    keep = int(edge_keep_s * sample_rate)
+    items = []
+    for i, w in enumerate(wavs):
+        w = np.asarray(w, dtype=np.float32).reshape(-1)
+        if w.size:
+            items.append((w, gaps[i - 1] if 0 < i <= len(gaps) else None))
+    out: List[Any] = []
+    prev_tail = 0
+    last = len(items) - 1
+    for i, (w, gap_before) in enumerate(items):
+        lead, tail = _edge_silence(w, sample_rate)
+        a = max(0, lead - keep) if i > 0 else 0
+        b = w.size - (max(0, tail - keep) if i < last else 0)
+        if i > 0:
+            pause = pauses.get(gap_before or "", pauses["minor"])
+            zeros = int(pause * sample_rate) - min(prev_tail, keep) - min(lead, keep)
+            out.append(np.zeros(max(0, zeros), dtype=np.float32))
+        out.append(w[a:b])
+        prev_tail = tail
+    if not out:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(out).astype(np.float32, copy=False)
+
+
 def generate_tts_vieneu_sync(
     text: str,
     output_path: Union[str, Path],
@@ -347,16 +438,31 @@ def generate_tts_vieneu_sync(
     if is_vieneu_package_available():
         try:
             tts = get_vieneu_tts_instance()
+            from config.env import env_flag
+
             with _vieneu_lock:
-                audio = tts.infer(
-                    clean_text,
-                    voice=target_voice_param,
-                    apply_watermark=apply_watermark,
-                    denoise=denoise,
-                    temperature=temperature,
-                    repetition_penalty=repetition_penalty,
-                    **kwargs,
-                )
+                clauses = split_punctuation_clauses(clean_text) if env_flag("V1_VIENEU_PUNCT_PAUSES", True) else []
+                if len(clauses) > 1:
+                    wavs = tts.infer_batch(
+                        [c for c, _ in clauses],
+                        voice=target_voice_param,
+                        apply_watermark=apply_watermark,
+                        denoise=denoise,
+                        temperature=temperature,
+                        repetition_penalty=repetition_penalty,
+                        **kwargs,
+                    )
+                    audio = join_clauses_with_pauses(wavs, [g for _, g in clauses[:-1]], tts.sample_rate)
+                else:
+                    audio = tts.infer(
+                        clean_text,
+                        voice=target_voice_param,
+                        apply_watermark=apply_watermark,
+                        denoise=denoise,
+                        temperature=temperature,
+                        repetition_penalty=repetition_penalty,
+                        **kwargs,
+                    )
 
             out_str = str(out_file)
             if out_str.lower().endswith(".mp3"):
