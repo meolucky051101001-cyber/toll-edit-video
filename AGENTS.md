@@ -30,3 +30,4 @@
 - CapCut poll có thể trả `ret=3100 task rate limit` (data rỗng): `_run_capcut_tts_once` backoff và poll tiếp cùng task thay vì tạo task mới.
 - VieNeu tách mệnh đề theo dấu câu rồi sinh batch một lượt bằng `infer_batch`: `, ; :` nghỉ 0.30s (`V1_VIENEU_COMMA_PAUSE_S`), `. ! ? …` nghỉ 0.40s (`V1_VIENEU_SENTENCE_PAUSE_S`); `V1_VIENEU_PUNCT_PAUSES=0` để tắt. Khóa cache giọng VieNeu đã kèm cấu hình này.
 - Video khóa giọng nữ (auto nữ, hoặc thủ công/fallback với giọng nữ) tự xuất vào `D:\Vẽ` (`V1_FEMALE_OUTPUT_DIR`, rỗng = tắt; thư mục không tồn tại thì về `AUTODUB_OUTPUT_DIR`); nam/dual vẫn `D:\banve`; delivery path chỉ định riêng luôn ưu tiên.
+- Giọng nam đổi xưng hô "cậu" thành "bạn" ngay trước TTS (cả phụ đề), giữ "cậu bé/cậu nhóc/cậu ta/cậu chủ/cậu út/cậu ruột..."; `V1_MALE_VOICE_USE_BAN=0` để tắt; module `ai/v1_pronoun_policy.py`.

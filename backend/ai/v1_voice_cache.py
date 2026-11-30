@@ -27,6 +27,11 @@ def voice_cache_key(segment, voice_source, voice_param, max_duration=None):
         content = normalize_text_for_tts(content)
     except Exception:
         pass
+    try:
+        from ai.v1_pronoun_policy import apply_voice_address_policy
+        content = apply_voice_address_policy(content, voice_source, voice_param)
+    except Exception:
+        pass
     from v1_speech_guard import natural_speed_limit
     raw = [CACHE_KEY_VERSION, content, voice_source, str(voice_param), fingerprint, target_dur,
            natural_speed_limit()]

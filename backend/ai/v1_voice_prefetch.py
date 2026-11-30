@@ -29,6 +29,11 @@ class CapCutPrefetch:
             if len(self.submitted) >= 12 or self.stopped() or self.closed.is_set():
                 break
             spoken = normalize_text_for_tts(text.strip())
+            try:
+                from .v1_pronoun_policy import apply_voice_address_policy
+                spoken = apply_voice_address_policy(spoken, "capcut", self.voice)
+            except Exception:
+                pass
             path = raw_voice_path(self.folder, spoken, self.voice)
             if spoken and path not in self.submitted and not path.exists():
                 self.submitted.add(path)

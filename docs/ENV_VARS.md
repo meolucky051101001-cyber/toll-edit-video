@@ -6,7 +6,7 @@ File này được sinh tự động bởi `python scripts/gen_env_docs.py`. Kh�
 Cột *Mặc định* là giá trị viết trong code. Nhiều giá trị nghĩa là các module dùng
 mặc định khác nhau cho cùng một biến; nên xem lại những dòng đó.
 
-Tổng: 229 biến.
+Tổng: 230 biến.
 
 | Biến | Mặc định | Nơi đọc |
 |---|---|---|
@@ -183,6 +183,7 @@ Tổng: 229 biến.
 | `V1_GPU_LOCALIZED_BLUR` | `True` | `backend/v1_gpu_subtitle_blur.py` |
 | `V1_HANDOFF_ALLOWED_DIRS` | — | `backend/handoff_api.py` |
 | `V1_KEEP_WARM_EVICT_BELOW_MB` | `4000` | `backend/v1_gpu_gatekeeper.py` |
+| `V1_MALE_VOICE_USE_BAN` | `True` | `backend/ai/v1_pronoun_policy.py` |
 | `V1_MAX_NATURAL_SPEED` | `(tính lúc chạy)` | `backend/v1_speech_guard.py` |
 | `V1_MAX_VIDEO_DURATION_MINUTES` | `60.0` | `backend/v1_video_router.py` |
 | `V1_MEDIUM_MAX_SECONDS` | `420.0` | `backend/v1_video_router.py` |
