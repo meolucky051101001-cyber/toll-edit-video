@@ -6,7 +6,7 @@ File này được sinh tự động bởi `python scripts/gen_env_docs.py`. Kh�
 Cột *Mặc định* là giá trị viết trong code. Nhiều giá trị nghĩa là các module dùng
 mặc định khác nhau cho cùng một biến; nên xem lại những dòng đó.
 
-Tổng: 225 biến.
+Tổng: 228 biến.
 
 | Biến | Mặc định | Nơi đọc |
 |---|---|---|
@@ -225,6 +225,9 @@ Tổng: 225 biến.
 | `V1_TELEGRAM_PREFETCH_DEPTH` | `1` | `backend/telegram_bot.py` |
 | `V1_TRANSLATION_MEANING_POLICY` | `warn` | `backend/ai/v1_translation_meaning.py` |
 | `V1_TTS_WORKERS` | `6` | `backend/ai/voice_cloning.py`, `backend/main.py` |
+| `V1_VIENEU_COMMA_PAUSE_S` | `0.3` | `backend/ai/vieneu_tts_service.py` |
+| `V1_VIENEU_PUNCT_PAUSES` | `True` | `backend/ai/vieneu_tts_service.py` |
+| `V1_VIENEU_SENTENCE_PAUSE_S` | `0.4` | `backend/ai/vieneu_tts_service.py` |
 | `V1_VISUAL_OCR_MAX_SAMPLES` | `20000` | `backend/ocr_utils.py` |
 | `V1_VOICE_DIALOGUE_MODE` | — | `backend/ai/v1_auto_voice.py` |
 | `V1_WHISPER_BEAM_SIZE` | `2` | `backend/ai/transcription.py` |
