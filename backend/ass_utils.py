@@ -951,21 +951,70 @@ def _ass_segment_events(seg, held_tracks, seg_s, seg_e, c):
             ],
             key=lambda b: (float(_block_value(b, "start", seg_s)), float(_block_value(b, "end", seg_e))),
         )
-        runs = []
+
+        def _merge_spans(spans):
+            merged = []
+            for a, b in sorted(spans):
+                if b <= a:
+                    continue
+                if merged and a <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+                else:
+                    merged.append((a, b))
+            return merged
+
+        def _subtract_spans(spans, covered):
+            rem = list(spans)
+            for cs, ce in covered:
+                nxt = []
+                for a, b in rem:
+                    if ce <= a or cs >= b:
+                        nxt.append((a, b))
+                    else:
+                        if a < cs:
+                            nxt.append((a, cs))
+                        if ce < b:
+                            nxt.append((ce, b))
+                rem = nxt
+            return rem
+
+        band_clusters = []
         for b in ov_cands:
-            b_y1 = float(_block_value(b, "y_pct", 0.0))
-            b_y2 = float(_block_value(b, "max_y_pct", 0.0))
-            b_cy = (b_y1 + b_y2) * 0.5
-            b_ov = min(seg_e, float(_block_value(b, "end", seg_e))) - max(seg_s, float(_block_value(b, "start", seg_s)))
-            if not runs:
-                runs.append([b])
-                continue
-            cur_run = runs[-1]
-            run_cy = sum((float(_block_value(x, "y_pct", 0.0)) + float(_block_value(x, "max_y_pct", 0.0))) * 0.5 for x in cur_run) / len(cur_run)
-            if abs(b_cy - run_cy) <= 0.045:
-                cur_run.append(b)
-            elif b_ov >= 0.25:
-                runs.append([b])
+            b_cy = (float(_block_value(b, "y_pct", 0.0)) + float(_block_value(b, "max_y_pct", 0.0))) * 0.5
+            placed = False
+            for grp in band_clusters:
+                grp_cy = sum((float(_block_value(x, "y_pct", 0.0)) + float(_block_value(x, "max_y_pct", 0.0))) * 0.5 for x in grp) / len(grp)
+                if abs(b_cy - grp_cy) <= 0.045:
+                    grp.append(b)
+                    placed = True
+                    break
+            if not placed:
+                band_clusters.append([b])
+
+        band_infos = []
+        for grp in band_clusters:
+            spans = _merge_spans(
+                (max(seg_s, float(_block_value(x, "start", seg_s))), min(seg_e, float(_block_value(x, "end", seg_e))))
+                for x in grp
+            )
+            cov_s = sum(b - a for a, b in spans)
+            avg_w = sum(max(0.0, float(_block_value(x, "max_x_pct", 1.0)) - float(_block_value(x, "x_pct", 0.0))) for x in grp) / len(grp)
+            avg_cx = sum((float(_block_value(x, "x_pct", 0.0)) + float(_block_value(x, "max_x_pct", 1.0))) * 0.5 for x in grp) / len(grp)
+            band_infos.append((grp, spans, (round(cov_s, 4), round(avg_w, 4), -round(abs(avg_cx - 0.5), 4))))
+
+        band_infos.sort(key=lambda item: item[2], reverse=True)
+        covered_spans = []
+        kept_bands = []
+        for grp, spans, _ in band_infos:
+            exclusive = _subtract_spans(spans, covered_spans)
+            excl_s = sum(b - a for a, b in exclusive)
+            if not kept_bands or excl_s >= 0.25:
+                first_t = exclusive[0][0] if exclusive else spans[0][0]
+                kept_bands.append((first_t, grp))
+                covered_spans = _merge_spans(covered_spans + spans)
+        kept_bands.sort(key=lambda item: item[0])
+        runs = [grp for _, grp in kept_bands]
+        run_starts = [first_t for first_t, _ in kept_bands]
 
         def _envelope_anchor(group):
             base = max(group, key=_anchor_score)
@@ -990,7 +1039,7 @@ def _ass_segment_events(seg, held_tracks, seg_s, seg_e, c):
         cur_left = seg_s
         for idx_r, grp in enumerate(runs):
             if idx_r + 1 < len(runs):
-                raw_cut = float(_block_value(runs[idx_r + 1][0], "start", seg_e))
+                raw_cut = run_starts[idx_r + 1]
                 cut = max(cur_left + 0.15, min(seg_e - 0.15, raw_cut))
             else:
                 cut = seg_e

@@ -1085,26 +1085,36 @@ def _perform_visual_subtitle_ocr(cap, width, height, duration, existing_segments
     except ImportError:
         from visual_caption_timing import refine_observations, observation_intervals
 
+    timed_speech_keys = []
     speech_keys = set()
     for seg in source_segments or []:
-        speech_keys.add(_visual_caption_key(getattr(seg, "content", "")))
-        alt_txt = getattr(seg, "paraformer_alt", "")
-        if alt_txt:
-            speech_keys.add(_visual_caption_key(alt_txt))
-    speech_keys.discard('')
+        keys = set()
+        for raw in (getattr(seg, "content", ""), getattr(seg, "paraformer_alt", "")):
+            k = _visual_caption_key(raw)
+            if k:
+                keys.add(k)
+        if not keys:
+            continue
+        speech_keys.update(keys)
+        try:
+            s_sec = float(seg.start.total_seconds())
+            e_sec = float(seg.end.total_seconds())
+        except AttributeError:
+            s_sec = float(_ocr_field(seg, "start", -1.0) or -1.0)
+            e_sec = float(_ocr_field(seg, "end", -1.0) or -1.0)
+        if e_sec > s_sec >= 0.0:
+            timed_speech_keys.append((s_sec, e_sec, tuple(sorted(keys))))
 
-    @lru_cache(maxsize=4096)
-    def speech_similarity(text):
-        key = _visual_caption_key(text)
-        if not key:
+    def _speech_score(key, candidate_keys):
+        if not key or not candidate_keys:
             return 0.0
-        if key in speech_keys:
+        if key in candidate_keys:
             return 1.0
-        if len(key) >= 4 and any(key in sp for sp in speech_keys):
+        if len(key) >= 4 and any(key in sp for sp in candidate_keys):
             return 1.0
         best = 0.0
         klen = len(key)
-        for speech in speech_keys:
+        for speech in candidate_keys:
             slen = len(speech)
             if 2 * min(klen, slen) >= .65 * (klen + slen):
                 score = SequenceMatcher(None, key, speech, autojunk=False).ratio()
@@ -1119,15 +1129,58 @@ def _perform_visual_subtitle_ocr(cap, width, height, duration, existing_segments
                             return best
         return best
 
+    @lru_cache(maxsize=4096)
+    def _speech_sim_bucket(key, time_bucket):
+        if time_bucket is None or not timed_speech_keys:
+            return _speech_score(key, speech_keys)
+        t_sec = time_bucket * 0.5
+        nearby = []
+        for s_sec, e_sec, keys in timed_speech_keys:
+            if s_sec - 2.0 <= t_sec <= e_sec + 2.0:
+                nearby.extend(keys)
+        return _speech_score(key, nearby)
+
+    def speech_similarity(text, sample_time=None):
+        key = _visual_caption_key(text)
+        if not key:
+            return 0.0
+        bucket = None if (sample_time is None or not timed_speech_keys) else int(round(float(sample_time) * 2.0))
+        return _speech_sim_bucket(key, bucket)
+
     # Use individual speech-matching OCR rows, not an expanded/composite band
     # that may also enclose a creator watermark or nearby packaging labels.
     source_seeds = []
     if source_only:
+        seed_candidates = [
+            b for b in all_blocks
+            if _visual_chinese_count(b.text) >= 4
+            and speech_similarity(b.text, getattr(b, "sample_time", None)) >= .65
+        ]
+        by_frame_time = {}
+        for b in seed_candidates:
+            by_frame_time.setdefault(getattr(b, "sample_time", None), []).append(b)
         clusters = []
-        for block in all_blocks:
-            if _visual_chinese_count(block.text) < 4:
-                continue
-            if speech_similarity(block.text) < .65:
+        for block in seed_candidates:
+            cjk_n = _visual_chinese_count(block.text)
+            bw = float(block.max_x_pct - block.x_pct)
+            bcx = (float(block.x_pct) + float(block.max_x_pct)) * 0.5
+            in_primary_band = (
+                block.max_y_pct >= band.top - .015 and block.y_pct <= band.bottom + .015
+            )
+            if (
+                not in_primary_band
+                and cjk_n <= 5
+                and bw < 0.25
+                and abs(bcx - 0.5) > 0.15
+                and any(
+                    other is not block
+                    and (
+                        (other.max_y_pct >= band.top - .015 and other.y_pct <= band.bottom + .015)
+                        or float(other.max_x_pct - other.x_pct) >= max(0.28, bw * 1.6)
+                    )
+                    for other in by_frame_time.get(getattr(block, "sample_time", None), ())
+                )
+            ):
                 continue
             center = (block.y_pct + block.max_y_pct) / 2
             group = next((g for g in clusters if abs(center - g[0]) < .025), None)
@@ -1150,7 +1203,7 @@ def _perform_visual_subtitle_ocr(cap, width, height, duration, existing_segments
             for g_cy, group in clusters
             if (
                 len(group) >= max(1, support * .25)
-                or (len(group) >= 2 and max(speech_similarity(x.text) for x in group) >= .82)
+                or (len(group) >= 2 and max(speech_similarity(x.text, getattr(x, "sample_time", None)) for x in group) >= .82)
                 or any(abs(g_cy - sc) <= .025 for sc in band_sel_centers)
             )
             for b in group
@@ -1268,9 +1321,10 @@ def _perform_visual_subtitle_ocr(cap, width, height, duration, existing_segments
 
     def caption_blocks(blocks):
         selected = []
+        selected_meta = []
         for block in _rescue_split_single_cjk_blocks(blocks):
             cjk_n = _visual_chinese_count(block.text)
-            sim = speech_similarity(block.text) if (source_only and cjk_n >= 4) else 0.0
+            sim = speech_similarity(block.text, getattr(block, "sample_time", None)) if (source_only and cjk_n >= 4) else 0.0
             matches_speech = bool(
                 source_only and ((cjk_n >= 6 and sim >= .8) or (cjk_n >= 4 and sim >= .88))
             )
@@ -1307,12 +1361,19 @@ def _perform_visual_subtitle_ocr(cap, width, height, duration, existing_segments
                 pos = bisect_left(xs, cx)
                 for x in xs[max(0, pos - 1):pos + 1]:
                     dx = min(dx, abs(cx - x))
-            if not matches_speech and (
+            off_center = (
                 dx > (.145 if (source_only and seeds_centered) else .25)
                 or (block.max_x_pct - block.x_pct < .25 and dx > .15)
-            ):
+            )
+            if not matches_speech and off_center:
                 continue
             selected.append(block)
+            selected_meta.append((in_band, off_center, cjk_n))
+        if source_only and any(in_b for in_b, _, _ in selected_meta):
+            selected = [
+                blk for blk, (in_b, off_c, cn) in zip(selected, selected_meta)
+                if in_b or not (off_c and cn <= 5)
+            ]
         return _merge_colinear_frame_blocks(selected)
 
     speech_intervals = sorted(
