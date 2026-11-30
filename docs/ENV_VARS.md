@@ -6,7 +6,7 @@ File này được sinh tự động bởi `python scripts/gen_env_docs.py`. Kh�
 Cột *Mặc định* là giá trị viết trong code. Nhiều giá trị nghĩa là các module dùng
 mặc định khác nhau cho cùng một biến; nên xem lại những dòng đó.
 
-Tổng: 230 biến.
+Tổng: 234 biến.
 
 | Biến | Mặc định | Nơi đọc |
 |---|---|---|
@@ -185,6 +185,8 @@ Tổng: 230 biến.
 | `V1_KEEP_WARM_EVICT_BELOW_MB` | `4000` | `backend/v1_gpu_gatekeeper.py` |
 | `V1_MALE_VOICE_USE_BAN` | `True` | `backend/ai/v1_pronoun_policy.py` |
 | `V1_MAX_NATURAL_SPEED` | `(tính lúc chạy)` | `backend/v1_speech_guard.py` |
+| `V1_MAX_OUTPUT_FPS` | `60.0` | `backend/video_utils.py` |
+| `V1_MAX_OUTPUT_SHORT_SIDE` | `1080` | `backend/video_utils.py` |
 | `V1_MAX_VIDEO_DURATION_MINUTES` | `60.0` | `backend/v1_video_router.py` |
 | `V1_MEDIUM_MAX_SECONDS` | `420.0` | `backend/v1_video_router.py` |
 | `V1_METRICS_VIDEO_ID` | `untracked` | `backend/v1_resource_control.py` |
@@ -198,7 +200,9 @@ Tổng: 230 biến.
 | `V1_OCR_KEEP_WARM_MIN_VRAM_MB` | `1800` | `backend/ocr_utils.py` |
 | `V1_OCR_MAX_SAMPLES_PER_SEGMENT` | `8` | `backend/ocr_utils.py` |
 | `V1_OCR_ROI_DIFF_SKIP` | `1` | `backend/ocr_utils.py` |
+| `V1_OCR_SEQUENTIAL_MAX_SKIP_S` | `12.0` | `backend/ocr_utils.py` |
 | `V1_OCR_SOURCE_MIN_GAP_FRAMES` | `2` | `backend/ocr_utils.py` |
+| `V1_OCR_SOURCE_MIN_GAP_S` | `0.0667` | `backend/ocr_utils.py` |
 | `V1_OCR_TIMELINE_FAST_REC` | `1` | `backend/ocr_utils.py` |
 | `V1_OCR_TIMEOUT_SECONDS` | `900` | `backend/ocr_utils.py` |
 | `V1_OCR_TRACK_INTERVAL` | `0.55` | `backend/ocr_utils.py` |

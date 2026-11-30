@@ -341,3 +341,107 @@ def test_attach_source_tracks_compensates_unconsumed_clause_prefix_without_fille
     # Pure modal filler '嗯' before '谁定制的极简风' is NOT expanded
     assert seg9.tracking_blocks[-1].x_pct == pytest.approx(0.520)
 
+
+def test_distant_speech_packaging_label_never_creates_false_secondary_band():
+    pts = [i / 10.0 for i in range(32)]
+
+    class Capture:
+        index = 0
+        def set(self, prop, value):
+            self.index = 0
+            return True
+        def read(self):
+            if self.index >= len(pts):
+                return False, None
+            img = np.full((1280, 720, 3), self.index, dtype=np.uint8)
+            self.index += 1
+            return True, img
+        def get(self, prop):
+            return {
+                cv2.CAP_PROP_FRAME_COUNT: len(pts),
+                cv2.CAP_PROP_POS_FRAMES: self.index,
+                cv2.CAP_PROP_POS_MSEC: pts[max(0, self.index - 1)] * 1000.0,
+            }.get(prop, 0)
+
+    def recognize(images):
+        out = []
+        for frame in images:
+            idx = int(frame[0, 0, 0])
+            if idx < 22:
+                rows = [([[98, 832], [621, 832], [621, 886], [98, 886]], "失物招领处到现在都没有给我发货", 0.99)]
+            else:
+                rows = [([[245, 828], [467, 828], [467, 890], [245, 890]], "白鸟匣先发了", 0.99)]
+            if 2 <= idx <= 16:
+                rows.append(([[449, 908], [555, 908], [555, 954], [449, 954]], "绢豆腐色", 0.98))
+            if 8 <= idx <= 30:
+                rows.append(([[135, 926], [246, 926], [246, 968], [135, 968]], "生奶油色", 0.98))
+            out.append(rows)
+        return out
+
+    segs = [
+        NS(index=1, start=timedelta(seconds=0.2), end=timedelta(seconds=3.18),
+           content="失物招领处到现在没有给我发货白鸟匣先发了", paraformer_alt=""),
+        NS(index=9, start=timedelta(seconds=27.36), end=timedelta(seconds=31.42),
+           content="这一支是生奶油色这一支绢豆腐色我们先来看生奶油的", paraformer_alt=""),
+    ]
+    band = NS(top=0.646, bottom=0.695, support=12, mode="asr_match", selected_by_segment={})
+    with patch.object(ocr, "_readtext_batch", side_effect=recognize), \
+         patch.object(ocr, "detect_static_watermarks", return_value=[]):
+        tracks, _ = ocr._perform_visual_subtitle_ocr(
+            Capture(), 720, 1280, 3.2, [], lambda: False,
+            source_band=band, source_segments=segs,
+        )
+    assert tracks
+    assert all("绢豆腐" not in t.text and "生奶油" not in t.text for t in tracks)
+    assert all(0.64 <= (t.y_pct + t.max_y_pct) * 0.5 <= 0.70 for t in tracks)
+
+    # Same-frame check: even when the speaker says '生奶油色' at t=0.5s, a short off-center
+    # box label must not survive alongside a real centered in-band subtitle.
+    segs_same = [
+        NS(index=1, start=timedelta(seconds=0.0), end=timedelta(seconds=3.2),
+           content="失物招领处到现在没有给我发货这一支是生奶油色白鸟匣先发了", paraformer_alt=""),
+    ]
+    with patch.object(ocr, "_readtext_batch", side_effect=recognize), \
+         patch.object(ocr, "detect_static_watermarks", return_value=[]):
+        tracks_same, _ = ocr._perform_visual_subtitle_ocr(
+            Capture(), 720, 1280, 3.2, [], lambda: False,
+            source_band=band, source_segments=segs_same,
+        )
+    assert tracks_same
+    assert all("生奶油" not in t.text for t in tracks_same)
+
+
+def test_concurrent_secondary_band_never_ping_pongs_vietnamese_subtitle(tmp_path):
+    tracks = [
+        _trk("失物招领处到现在都没有给我发货", 0.0, 0.9, 0.136, 0.863, top=0.650, bottom=0.692),
+        _trk("绢豆腐色", 0.2, 1.1, 0.623, 0.771, top=0.709, bottom=0.746),
+        _trk("生奶油色", 0.8, 1.67, 0.286, 0.422, top=0.717, bottom=0.748),
+        _trk("失物招领处到现在都没有给我发货", 0.9, 1.8, 0.136, 0.863, top=0.650, bottom=0.692),
+        _trk("绢豆腐色", 1.1, 1.6, 0.623, 0.771, top=0.709, bottom=0.746),
+        _trk("生奶油色", 1.7, 2.27, 0.187, 0.342, top=0.723, bottom=0.756),
+        _trk("失物招领处到现在都没有给我发货", 1.8, 2.2, 0.136, 0.863, top=0.650, bottom=0.692),
+        _trk("白鸟匣先发了", 2.2, 3.17, 0.341, 0.649, top=0.647, bottom=0.695),
+        _trk("生奶油色", 2.47, 3.0, 0.187, 0.320, top=0.729, bottom=0.757),
+    ]
+    seg1 = NS(
+        index=1,
+        start=timedelta(seconds=0.20),
+        end=timedelta(seconds=3.18),
+        content="Bên Lost and Found vẫn chưa giao hàng cho mình, Bạch Điểu Hạp giao trước",
+        tracking_blocks=tracks,
+        best_block=tracks[0],
+        ocr_mask_status="located",
+        geometry_verified=True,
+        visual_sub_to_speech=False,
+    )
+    ass_path = tmp_path / "no_pingpong.ass"
+    generate_ass_file([seg1], [], ass_path, play_res_x=720, play_res_y=1280, cover_style="localized_blur")
+    ass_text = ass_path.read_text(encoding="utf-8-sig")
+    import re
+    ys = [int(m) for m in re.findall(r"\\pos\(\d+,(\d+)\)", ass_text)]
+    assert ys
+    # Must stay locked on the main subtitle band (~820..850), never jumping down to ~910
+    assert all(800 <= y <= 865 for y in ys), ys
+    assert len(set(ys)) <= 2
+
+
