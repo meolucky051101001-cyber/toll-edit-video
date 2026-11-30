@@ -1002,3 +1002,68 @@ def test_cpu_inplace_blur_accuracy_3stage_pipeline_stop_and_nvenc_preset(tmp_pat
     nvenc_idx2 = recorded_cmds[-1].index("h264_nvenc")
     nvenc_slice2 = recorded_cmds[-1][nvenc_idx2:]
     assert nvenc_slice2[1:5] == ["-preset", "p4", "-tune", "hq"]
+
+
+def test_source_min_gap_scales_with_frame_rate(monkeypatch):
+    from backend import ocr_utils as ocr
+
+    monkeypatch.delenv("V1_OCR_SOURCE_MIN_GAP_FRAMES", raising=False)
+    monkeypatch.delenv("V1_OCR_SOURCE_MIN_GAP_S", raising=False)
+    assert ocr._source_min_gap_frames(29.97) == 2
+    assert ocr._source_min_gap_frames(30.0) == 2
+    assert ocr._source_min_gap_frames(59.94) == 4
+    assert ocr._source_min_gap_frames(119.99) == 8
+    assert ocr._source_min_gap_frames(24.0) == 2
+    monkeypatch.setenv("V1_OCR_SOURCE_MIN_GAP_FRAMES", "3")
+    assert ocr._source_min_gap_frames(30.0) == 3
+    monkeypatch.setenv("V1_OCR_SOURCE_MIN_GAP_S", "0")
+    assert ocr._source_min_gap_frames(120.0) == 3
+
+
+def test_read_ocr_frame_at_sequential_and_seek_fallback(monkeypatch):
+    from backend import ocr_utils as ocr
+
+    class FakeCap:
+        def __init__(self, fps=30.0, stuck_clock=False):
+            self.fps = fps
+            self.stuck_clock = stuck_clock
+            self.pos = 0
+            self.grabs = 0
+            self.seeks = []
+
+        def get(self, prop):
+            return 0.0 if self.stuck_clock else (self.pos / self.fps) * 1000.0
+
+        def set(self, prop, value):
+            self.seeks.append(value)
+            self.pos = int(round((value / 1000.0) * self.fps))
+            return True
+
+        def grab(self):
+            self.grabs += 1
+            self.pos += 1
+            return True
+
+        def retrieve(self):
+            return True, self.pos
+
+        def read(self):
+            return True, self.pos
+
+    monkeypatch.delenv("V1_OCR_SEQUENTIAL_MAX_SKIP_S", raising=False)
+    cap = FakeCap(fps=30.0)
+    ok, f1 = ocr._read_ocr_frame_at(cap, 1.0, 30.0)
+    assert ok and f1 == 30 and cap.grabs == 30 and cap.seeks == []
+
+    # Backward timestamp falls back to seek
+    ok, f2 = ocr._read_ocr_frame_at(cap, 0.5, 30.0)
+    assert ok and f2 == 15 and len(cap.seeks) == 1
+
+    # Large forward jump (> max_skip) falls back to seek
+    ok, f3 = ocr._read_ocr_frame_at(cap, 20.0, 30.0)
+    assert ok and f3 == 600 and len(cap.seeks) == 2
+
+    # Stuck POS_MSEC bails out after 5 grabs and seeks
+    stuck = FakeCap(fps=30.0, stuck_clock=True)
+    ok, f4 = ocr._read_ocr_frame_at(stuck, 2.0, 30.0)
+    assert ok and f4 == 60 and stuck.grabs == 5 and len(stuck.seeks) == 1

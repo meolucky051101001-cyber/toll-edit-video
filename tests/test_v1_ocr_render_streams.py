@@ -42,6 +42,15 @@ def metadata(index=1, width=2160, height=3840, duration=20.0, cover=True, audio=
     return {"streams": streams, "format": {"duration": str(duration)}}
 
 
+def renderer_helpers():
+    tree = ast.parse((CANDIDATE / "video_utils.py").read_text(encoding="utf-8-sig"))
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+               and node.name in ("v1_output_fps_cap", "v1_output_size")]
+    scope = {}
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), "isolated-caps", "exec"), scope)
+    return scope
+
+
 def renderer(runner):
     tree = ast.parse((CANDIDATE / "video_utils.py").read_text(encoding="utf-8-sig"))
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "process_video")
@@ -50,9 +59,35 @@ def renderer(runner):
              "os": os, "time": time, "subprocess": subprocess, "logger": logging.getLogger("test.render"),
              "run_batch_subprocess": runner, "CREATE_NO_WINDOW": 0, "Optional": Optional,
              "print": lambda *args, **kwargs: None}
-    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == '_srt_style']
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in ('_srt_style', 'v1_output_fps_cap', 'v1_output_size')]
     exec(compile(ast.Module(body=helpers + [function], type_ignores=[]), "isolated-render", "exec"), scope)
     return scope["process_video"]
+
+
+class OutputCapTests(unittest.TestCase):
+    def setUp(self):
+        self.caps = renderer_helpers()
+
+    def test_fps_cap(self):
+        cap = self.caps["v1_output_fps_cap"]
+        for fps, expected in ((0, None), (29.97, None), (30, None), (59.94, None), (60, None),
+                              (119.988, 60.0), (120, 60.0), (90, 30.0), (240, 60.0), (100, 60.0)):
+            self.assertEqual(cap(fps), expected, fps)
+        with patch.dict(os.environ, {"V1_MAX_OUTPUT_FPS": "0"}):
+            self.assertIsNone(cap(120))
+        with patch.dict(os.environ, {"V1_MAX_OUTPUT_FPS": "30"}):
+            self.assertEqual(cap(60), 30.0)
+
+    def test_size_cap(self):
+        size = self.caps["v1_output_size"]
+        self.assertEqual(size(2160, 3840), (1080, 1920))
+        self.assertEqual(size(1440, 2560), (1080, 1920))
+        self.assertEqual(size(3840, 2160), (1920, 1080))
+        self.assertEqual(size(1080, 1920), (1080, 1920))
+        self.assertEqual(size(720, 1280), (720, 1280))
+        with patch.dict(os.environ, {"V1_MAX_OUTPUT_SHORT_SIDE": "0"}):
+            self.assertEqual(size(2160, 3840), (2160, 3840))
+            self.assertEqual(size(4320, 7680), (2304, 4096))
 
 
 class MediaTests(unittest.TestCase):
@@ -122,6 +157,16 @@ class MediaTests(unittest.TestCase):
         output = media.select_main_video(metadata(cover=False))
         with patch.object(media, "probe_main_video", return_value=output):
             self.assertIs(media.validate_video_output("unused", source, require_audio=True), output)
+
+    def test_capped_frame_rate_is_validated_against_expected_fps(self):
+        data = metadata(cover=False)
+        data["streams"][0]["avg_frame_rate"] = "120/1"
+        source = media.select_main_video(data)
+        output = media.select_main_video(metadata(cover=False))
+        with patch.object(media, "probe_main_video", return_value=output):
+            with self.assertRaises(ValueError):
+                media.validate_video_output("unused", source)
+            self.assertIs(media.validate_video_output("unused", source, expected_fps=29.97), output)
 
     def test_accept_tail_padded_output_within_allowed_pad(self):
         source = media.select_main_video(metadata(duration=30.7, cover=False))
@@ -276,8 +321,31 @@ class RenderTests(unittest.TestCase):
         maps = [command[i + 1] for i, token in enumerate(command) if token == "-map"]
         self.assertEqual(maps, ["0:1", "1:a:0"])
         self.assertIn("h264_nvenc", command)
-        self.assertNotIn("scale=", " ".join(command))
         self.assertNotIn("-r", command)
+
+    def test_1080p_source_keeps_geometry_and_frame_rate(self):
+        source = media.select_main_video(metadata(width=1080, height=1920))
+        with patch.object(media, "probe_main_video", return_value=source), patch.object(
+            media, "validate_video_output", return_value=source
+        ) as validate:
+            self.assertTrue(renderer(self.run_ok)(self.video, self.subs, self.audio, self.output, delogo=False))
+        joined = " ".join(self.commands[0])
+        self.assertNotIn("scale=", joined)
+        self.assertNotIn("fps=", joined)
+        self.assertIsNone(validate.call_args.kwargs["expected_fps"])
+
+    def test_4k_120fps_source_is_capped_to_1080p_60fps(self):
+        data = metadata(width=2160, height=3840)
+        data["streams"][1]["avg_frame_rate"] = "120/1"
+        source = media.select_main_video(data)
+        with patch.object(media, "probe_main_video", return_value=source), patch.object(
+            media, "validate_video_output", return_value=source
+        ) as validate:
+            self.assertTrue(renderer(self.run_ok)(self.video, self.subs, self.audio, self.output, delogo=False))
+        filters = self.commands[0][self.commands[0].index("-vf") + 1]
+        self.assertTrue(filters.startswith("fps=60,scale=1080:1920,"))
+        self.assertEqual(validate.call_args.kwargs["expected_size"], (1080, 1920))
+        self.assertEqual(validate.call_args.kwargs["expected_fps"], 60.0)
 
     def test_ass_cover_and_text_filter_is_not_dropped(self):
         with patch.object(media, "validate_video_output", return_value=self.source):

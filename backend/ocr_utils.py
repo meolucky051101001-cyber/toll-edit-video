@@ -1,6 +1,7 @@
 import cv2
 import logging
 import os
+import sys
 import tempfile
 import copy
 import math
@@ -205,6 +206,14 @@ def _resolve_timeline_fast_rec_model(policy):
     if tiny_dir.is_dir():
         return "PP-OCRv6_tiny_rec"
     return None
+
+
+def _source_min_gap_frames(fps):
+    """Caption-boundary precision: 2 frames at 30 fps, the same ~67 ms at higher rates."""
+    from config.env import env_float, env_int
+    frames = max(1, env_int("V1_OCR_SOURCE_MIN_GAP_FRAMES", 2))
+    seconds = max(0.0, env_float("V1_OCR_SOURCE_MIN_GAP_S", 0.0667))
+    return max(frames, round(seconds * max(0.0, float(fps or 0.0))))
 
 
 def _ocr_model_input(frame, roi):
@@ -1460,7 +1469,7 @@ def _perform_visual_subtitle_ocr(cap, width, height, duration, existing_segments
         return [observations[index] for index in indices]
 
     refine_min_gap = (
-        max(1, int(os.getenv("V1_OCR_SOURCE_MIN_GAP_FRAMES", "2")))
+        _source_min_gap_frames(eff_fps)
         if (source_only and frame_count >= 60)
         else 1
     )
@@ -1548,6 +1557,13 @@ def _decoded_occurrence(cap, crop_offset, scale):
         return (0, None, None, crop_offset, scale)
 
 def _ocr_stopped():
+    prefixes = (f"{__package__}.", "") if __package__ else ("",)
+    for prefix in prefixes:
+        shared_state = sys.modules.get(prefix + "shared_state")
+        batch_control = sys.modules.get(prefix + "batch_control")
+        if shared_state is not None and batch_control is not None and hasattr(batch_control, "stop_check"):
+            predicate = batch_control.stop_check.get()
+            return bool(getattr(shared_state, 'stop_requested', False)) or bool(predicate and predicate())
     try:
         from . import shared_state
         from .batch_control import stop_check
@@ -1970,6 +1986,39 @@ def _ocr_segment_texts(srt_segments):
     return segment_texts
 
 
+def _read_ocr_frame_at(cap, current_time, fps):
+    """Return the frame a seek to ``current_time`` would return.
+
+    Timestamps that lie a little ahead are reached by decoding forward
+    (grab only), which avoids a keyframe seek per sample on long-GOP sources.
+    """
+    from config.env import env_float
+    fps = max(float(fps or 30.0), 1.0)
+    target_frame = math.floor(current_time * fps + 0.5)
+    max_skip = env_float("V1_OCR_SEQUENTIAL_MAX_SKIP_S", 12.0)
+    grab, retrieve = getattr(cap, "grab", None), getattr(cap, "retrieve", None)
+    position_frame = round(float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0 * fps)
+    if (max_skip > 0 and callable(grab) and callable(retrieve)
+            and position_frame < target_frame <= position_frame + max_skip * fps):
+        stalled = 0
+        last_pos = position_frame
+        for _ in range(int(math.ceil(max_skip * fps)) + 2):
+            if not grab():
+                break
+            cur_pos = round(float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0 * fps)
+            if cur_pos >= target_frame:
+                return retrieve()
+            if cur_pos <= last_pos:
+                stalled += 1
+                if stalled >= 5:
+                    break
+            else:
+                stalled = 0
+                last_pos = cur_pos
+    cap.set(cv2.CAP_PROP_POS_MSEC, current_time * 1000)
+    return cap.read()
+
+
 def _collect_ocr_samples(cap, batch, target_timestamps):
     if batch.is_adaptive:
         try:
@@ -1991,8 +2040,7 @@ def _collect_ocr_samples(cap, batch, target_timestamps):
             if batch.early_band_locked and seg_idx in batch.sampled_seg_indices:
                 continue
 
-            cap.set(cv2.CAP_PROP_POS_MSEC, current_time * 1000)
-            ret, frame = cap.read()
+            ret, frame = _read_ocr_frame_at(cap, current_time, batch.fps)
             if not ret:
                 cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, (current_time - 0.2)) * 1000)
                 ret, frame = cap.read()
