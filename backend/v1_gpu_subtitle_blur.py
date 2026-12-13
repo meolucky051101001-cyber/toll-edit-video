@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -129,6 +130,26 @@ def _probe_sorted_packet_pts(video_path: str, stream_index: int) -> List[float]:
     return pts
 
 
+_SIMPLE_SCALE_RE = re.compile(r"^scale=(\d+):(\d+)$")
+
+
+def _build_decode_vf(pre_blur_vf: str, output_fps: Optional[float], use_cuda_hwaccel: bool) -> Tuple[bool, str]:
+    fps_part = f"fps={output_fps:g}" if output_fps else ""
+    if use_cuda_hwaccel and pre_blur_vf:
+        parts = [p.strip() for p in pre_blur_vf.split(",") if p.strip()]
+        idx = 1 if len(parts) >= 2 and parts[0] == "format=yuv420p" else 0
+        match = _SIMPLE_SCALE_RE.match(parts[idx]) if idx < len(parts) else None
+        if match:
+            w, h = match.group(1), match.group(2)
+            cuda_parts = ([fps_part] if fps_part else []) + [
+                f"scale_cuda={w}:{h}:format=yuv420p",
+                "hwdownload",
+                "format=yuv420p",
+            ] + parts[idx + 1:]
+            return True, ",".join(cuda_parts)
+    return False, ",".join(part for part in (fps_part, pre_blur_vf) if part)
+
+
 def _kill_proc_tree(proc: Optional[subprocess.Popen]) -> None:
     if proc is None:
         return
@@ -187,6 +208,7 @@ def render_video_with_gpu_localized_blur(
     filter_threads: str = "4",
     tail_pad_seconds: float = 0.0,
     deadline: Optional[float] = None,
+    output_fps: Optional[float] = None,
 ) -> Tuple[bool, str]:
     """Stream NVDEC -> CUDA Batched BoxBlur -> NVENC without CPU split branches.
 
@@ -214,6 +236,11 @@ def render_video_with_gpu_localized_blur(
     fps = float(source_video.fps or 30.0)
     if fps <= 0.0 or not math.isfinite(fps):
         fps = 30.0
+    if output_fps:
+        base_pts = pts_list[0] if pts_list else 0.0
+        fps = float(output_fps)
+        frame_count = int(math.ceil(float(source_video.duration or 0.0) * fps)) + 2
+        pts_list = [base_pts + i / fps for i in range(frame_count)]
 
     is_vfr = False
     if len(pts_list) >= 4:
@@ -240,12 +267,15 @@ def render_video_with_gpu_localized_blur(
         enc_proc: Optional[subprocess.Popen] = None
         stderr_chunks: List[bytes] = []
 
+        use_cuda_scale, dec_vf = _build_decode_vf(pre_blur_vf, output_fps, use_cuda_hwaccel)
         dec_cmd = ["ffmpeg", "-v", "error", "-nostdin"]
         if use_cuda_hwaccel:
             dec_cmd += ["-hwaccel", "cuda"]
+            if use_cuda_scale:
+                dec_cmd += ["-hwaccel_output_format", "cuda"]
         dec_cmd += ["-threads", "4", "-i", video_path, "-map", source_video.input_map]
-        if pre_blur_vf:
-            dec_cmd += ["-vf", pre_blur_vf]
+        if dec_vf:
+            dec_cmd += ["-vf", dec_vf]
         dec_cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]
 
         enc_cmd = ["ffmpeg", "-v", "warning", "-nostats", "-y"]
@@ -637,6 +667,7 @@ def render_video_with_gpu_localized_blur(
             validate_kwargs: Dict[str, Any] = {
                 "require_audio": True,
                 "expected_size": (output_width, output_height),
+                "expected_fps": output_fps,
             }
             if tail_pad_seconds > 0.0:
                 validate_kwargs["allowed_tail_pad"] = tail_pad_seconds

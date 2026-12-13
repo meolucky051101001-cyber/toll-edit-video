@@ -16,6 +16,8 @@ def test_cpu_normalization():
     assert "Core ai 5" in normalize_text_for_tts("Intel Core i5")
     assert "ai 5 13400 F" in normalize_text_for_tts("CPU i5 13400F")
     assert "ai 7 14700 K" in normalize_text_for_tts("CPU i7-14700K")
+    assert "ai 5 13400 F" in normalize_text_for_tts("i5-13400F")
+    assert "1 3 4 0 0" in normalize_text_for_tts("ID 13400")
     assert "Rai zen 7" in normalize_text_for_tts("AMD Ryzen 7")
     assert "X 3 D" in normalize_text_for_tts("Ryzen 7 7800X3D")
 

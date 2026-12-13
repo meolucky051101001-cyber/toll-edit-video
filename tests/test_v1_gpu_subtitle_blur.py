@@ -173,3 +173,60 @@ def test_conditional_asr_retranscribe_uses_in_memory_float32_slice(tmp_path: Pat
     assert passed_input.dtype == np.float32
     # No temporary WAV needed on disk when ndarray succeeds
     assert list(tmp_path.glob("*.wav")) == []
+
+
+def test_gpu_localized_blur_caps_high_frame_rate_source(tmp_path: Path):
+    if not gpu_localized_blur_available() or not shutil.which("ffmpeg"):
+        pytest.skip("Requires CUDA GPU + FFmpeg NVENC")
+
+    src_mp4 = tmp_path / "src120.mp4"
+    mix_wav = tmp_path / "mix.wav"
+    out_mp4 = tmp_path / "out60.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=120:duration=2",
+         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src_mp4)],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2",
+         "-ac", "2", str(mix_wav)],
+        check=True,
+    )
+    info = probe_main_video(str(src_mp4))
+    boxes = [{"start": 0.0, "end": 1.0, "x_pct": 0.1, "max_x_pct": 0.85, "y_pct": 0.75, "max_y_pct": 0.84}]
+    ok, reason = render_video_with_gpu_localized_blur(
+        video_path=str(src_mp4),
+        mixed_audio_path=str(mix_wav),
+        output_video_path=str(out_mp4),
+        source_video=info,
+        blur_boxes=boxes,
+        blur_settings={"sub_blur_radius": 12, "sub_blur_padding_x": 0.01, "sub_blur_padding_y": 0.01},
+        blur_width=180,
+        blur_height=320,
+        output_width=180,
+        output_height=320,
+        pre_blur_vf="scale=180:320",
+        post_blur_vf="format=yuv420p",
+        enc_args=["h264_nvenc", "-preset", "p4", "-b:v", "1500k"],
+        output_fps=60.0,
+    )
+    assert ok, reason
+    out = probe_main_video(str(out_mp4))
+    assert (out.width, out.height) == (180, 320)
+    assert abs(out.fps - 60.0) < 0.5
+    assert abs(out.duration - 2.0) < 0.3
+
+
+def test_build_decode_vf_uses_scale_cuda_for_simple_scale():
+    from backend.v1_gpu_subtitle_blur import _build_decode_vf
+
+    assert _build_decode_vf("scale=1080:1920", 60.0, True) == (
+        True,
+        "fps=60,scale_cuda=1080:1920:format=yuv420p,hwdownload,format=yuv420p",
+    )
+    assert _build_decode_vf("format=yuv420p,scale=1920:1080,delogo=x=2:y=2:w=10:h=10", None, True) == (
+        True,
+        "scale_cuda=1920:1080:format=yuv420p,hwdownload,format=yuv420p,delogo=x=2:y=2:w=10:h=10",
+    )
+    assert _build_decode_vf("scale=1080:1920", 60.0, False) == (False, "fps=60,scale=1080:1920")
+    assert _build_decode_vf("format=yuv420p", 30.0, True) == (False, "fps=30,format=yuv420p")

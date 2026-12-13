@@ -73,6 +73,8 @@ class ReleaseRegressions(unittest.TestCase):
             'backend/.env',
             'backend/.ENV.local',
             'backend/gdrive_token.json',
+            'backend/static/js/control_token.js',
+            'tests/js/secret_token.test.js',
             'v1_code_changes_only.patch',
             'backend/model_venv/x.py',
             '../backend/main.py',
@@ -96,6 +98,11 @@ class ReleaseRegressions(unittest.TestCase):
         zip_inventory = [str(p).replace('\\', '/') for p in pkg.iter_release_files(repo_root)]
         manifest_inventory = [str(p).replace('\\', '/') for p in collect_release_files(repo_root)]
         self.assertEqual(zip_inventory, manifest_inventory)
+        workflow = (repo_root / '.github/workflows/python-quality.yml').read_text(encoding='utf-8')
+        ci_tests = {line.strip().split('::')[0] for line in workflow.splitlines()
+                    if line.strip().startswith('tests/')}
+        ci_tests.update(path.relative_to(repo_root).as_posix() for path in (repo_root / 'tests/js').rglob('*.test.js'))
+        self.assertFalse(ci_tests.difference(zip_inventory), ci_tests.difference(zip_inventory))
         self.assertNotIn('CHATGPT_REVIEW_GUIDE.md', pkg.REQUIRED_RELEASE_FILES)
         self.assertIn('scripts/verify_runtime_health.py', zip_inventory)
         self.assertIn('tools/render_node/package.json', zip_inventory)

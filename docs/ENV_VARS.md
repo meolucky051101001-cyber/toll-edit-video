@@ -6,7 +6,7 @@ File này được sinh tự động bởi `python scripts/gen_env_docs.py`. Kh�
 Cột *Mặc định* là giá trị viết trong code. Nhiều giá trị nghĩa là các module dùng
 mặc định khác nhau cho cùng một biến; nên xem lại những dòng đó.
 
-Tổng: 230 biến.
+Tổng: 236 biến.
 
 | Biến | Mặc định | Nơi đọc |
 |---|---|---|
@@ -162,7 +162,7 @@ Tổng: 230 biến.
 | `TRUE_PEAK_MAX_DBTP` | `(tính lúc chạy)` | `backend/pipeline_v2/config.py` |
 | `TTS_BATCH_SEGMENTS` | `64` | `backend/pipeline_v2/config.py` |
 | `TTS_CONCURRENCY` | `3` | `backend/pipeline_v2/tts.py` |
-| `V1_ALLOW_EMERGENCY_SPEED` | `True` | `backend/ai/voice_cloning.py` |
+| `V1_ALLOW_EMERGENCY_SPEED` | `False` | `backend/ai/voice_cloning.py`, `backend/v1_speech_guard.py` |
 | `V1_ALLOW_TRANSLATION_FALLBACK` | `false` | `backend/ai/translation.py` |
 | `V1_ASR_CHUNKING` | `true` | `backend/ai/transcription.py`, `backend/main.py` |
 | `V1_ASR_JOB_OPTIONS` | `{}` | `backend/model_workers/v1_asr_worker.py` |
@@ -173,11 +173,13 @@ Tổng: 230 biến.
 | `V1_ASR_REUSE` | `0` / `1` | `backend/ai/transcription.py`, `backend/ai/v1_asr_cache.py` |
 | `V1_ASYNC_PROGRESS_NOTIFY` | `1` | `backend/v1_orchestrator.py` |
 | `V1_BLUR_CPU_INPLACE` | `True` | `backend/v1_gpu_subtitle_blur.py` |
+| `V1_CAPCUT_MAI_USE_VIENEU` | `True` | `backend/ai/vieneu_tts_service.py` |
 | `V1_CAPCUT_WORKERS` | `6` | `backend/ai/voice_cloning.py` |
+| `V1_CHI_MAI_CLARITY_EQ` | `True` | `backend/ai/vieneu_tts_service.py` |
 | `V1_DELOGO_MODE` | — | `backend/cloud/cloud_orchestrator.py`, `backend/v1_orchestrator.py` |
 | `V1_DEMUCS_MODEL` | — | `backend/ai/v1_model_policy.py` |
 | `V1_EDGE_WORKERS` | `4` | `backend/ai/voice_cloning.py` |
-| `V1_FEMALE_OUTPUT_DIR` | `D:\Vẽ` | `backend/ai/v1_auto_voice.py` |
+| `V1_FEMALE_OUTPUT_DIR` | `D:\Vẽ` | `backend/ai/v1_auto_voice.py`, `backend/workflow_api.py` |
 | `V1_FROZEN_CONFIG_RETENTION_DAYS` | `14` | `backend/job_config_service.py` |
 | `V1_GEMINI_VISION_DOMAIN_CLASSIFY` | `0` | `backend/ai/translation.py` |
 | `V1_GPU_LOCALIZED_BLUR` | `True` | `backend/v1_gpu_subtitle_blur.py` |
@@ -185,6 +187,8 @@ Tổng: 230 biến.
 | `V1_KEEP_WARM_EVICT_BELOW_MB` | `4000` | `backend/v1_gpu_gatekeeper.py` |
 | `V1_MALE_VOICE_USE_BAN` | `True` | `backend/ai/v1_pronoun_policy.py` |
 | `V1_MAX_NATURAL_SPEED` | `(tính lúc chạy)` | `backend/v1_speech_guard.py` |
+| `V1_MAX_OUTPUT_FPS` | `60.0` | `backend/video_utils.py` |
+| `V1_MAX_OUTPUT_SHORT_SIDE` | `1080` | `backend/video_utils.py` |
 | `V1_MAX_VIDEO_DURATION_MINUTES` | `60.0` | `backend/v1_video_router.py` |
 | `V1_MEDIUM_MAX_SECONDS` | `420.0` | `backend/v1_video_router.py` |
 | `V1_METRICS_VIDEO_ID` | `untracked` | `backend/v1_resource_control.py` |
@@ -198,7 +202,9 @@ Tổng: 230 biến.
 | `V1_OCR_KEEP_WARM_MIN_VRAM_MB` | `1800` | `backend/ocr_utils.py` |
 | `V1_OCR_MAX_SAMPLES_PER_SEGMENT` | `8` | `backend/ocr_utils.py` |
 | `V1_OCR_ROI_DIFF_SKIP` | `1` | `backend/ocr_utils.py` |
+| `V1_OCR_SEQUENTIAL_MAX_SKIP_S` | `12.0` | `backend/ocr_utils.py` |
 | `V1_OCR_SOURCE_MIN_GAP_FRAMES` | `2` | `backend/ocr_utils.py` |
+| `V1_OCR_SOURCE_MIN_GAP_S` | `0.0667` | `backend/ocr_utils.py` |
 | `V1_OCR_TIMELINE_FAST_REC` | `1` | `backend/ocr_utils.py` |
 | `V1_OCR_TIMEOUT_SECONDS` | `900` | `backend/ocr_utils.py` |
 | `V1_OCR_TRACK_INTERVAL` | `0.55` | `backend/ocr_utils.py` |
@@ -237,6 +243,6 @@ Tổng: 230 biến.
 | `V1_WHISPER_MODEL` | — | `backend/ai/v1_model_policy.py` |
 | `VOICE_API_KEY` | — | `backend/ai/v1_gemini_dispatcher.py`, `backend/cloud/cloud_orchestrator.py`, `backend/model_workers/v1_voice_worker.py`, `backend/v1_orchestrator.py` |
 | `WHISPER_MODEL` | — | `backend/ai/model_policy.py` |
-| `WINDIR` | `C:/Windows` / `C:\Windows` | `backend/ai/satori_renderer.py`, `backend/cloud/cloud_orchestrator.py`, `backend/subtitle_layout.py` |
+| `WINDIR` | `C:/Windows` / `C:\Windows` | `backend/ai/satori_renderer.py`, `backend/cloud/cloud_orchestrator.py`, `backend/studio_title_frames.py`, `backend/subtitle_layout.py` |
 | `XDG_CACHE_HOME` | — | `backend/cloud/gpu_scripts/setup_env.py` |
 | `XDG_DATA_HOME` | — | `backend/config/paths.py` |

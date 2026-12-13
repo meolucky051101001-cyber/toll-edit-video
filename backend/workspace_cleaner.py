@@ -15,12 +15,16 @@ Tính năng:
 
 from __future__ import annotations
 
+import json
+import logging
 import shutil
 import time
-import logging
-import delivery_ledger
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+import delivery_ledger
+from v1_checkpoint import ManifestManager, fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -45,19 +49,29 @@ def get_disk_free_gb(path: str | Path) -> float:
 
 
 def _job_manifests(workspace_dir):
-    from v1_checkpoint import ManifestManager
     ws = Path(workspace_dir)
     directory = ws / "bot_system" / "manifests"
     if not directory.is_dir():
         return []
     manager = ManifestManager(ws)
-    return [m for p in directory.glob("*.manifest.json")
-            if (m := manager.load_manifest(p.name.removesuffix(".manifest.json"))) is not None]
+    manifests = []
+    for path in directory.glob("*.manifest.json"):
+        job_id = path.name.removesuffix(".manifest.json")
+        manifest = manager.load_manifest(job_id)
+        if manifest is None or manifest.job_id != job_id:
+            logger.warning("Skipping cleanup: incomplete manifest inventory")
+            return None
+        manifests.append(manifest)
+    return manifests
+
+
+def _active_job_dirs(manifests):
+    return {Path(m.effective_config["output_dir"]).resolve() for m in manifests
+            if m.status != "completed" and m.effective_config.get("output_dir")}
 
 
 def _verified_delivery(manifest):
     from dashboard_media import media_status
-    from v1_checkpoint import fingerprint
     if manifest.status != "completed" or not manifest.output_video_path:
         return False
     temp_render = manifest.stages.get("video_rendering", {}).get("artifacts", {}).get("temp_render")
@@ -72,11 +86,19 @@ def _verified_delivery(manifest):
 def clean_completed_job_intermediate_files(job_id: str, workspace_dir: str | Path,
                                            job_directory: Optional[str | Path] = None) -> int:
     """Remove disposable scratch and duplicate final video; retain checkpoint media."""
-    from v1_checkpoint import fingerprint
     ws = Path(workspace_dir).resolve()
     manifests = _job_manifests(ws)
+    if not manifests:
+        return 0
     manifest = next((m for m in manifests if m.job_id == job_id), None)
-    if not manifest or not _verified_delivery(manifest):
+    if not manifest:
+        return 0
+    return _clean_completed_job(manifest, ws, _active_job_dirs(manifests), job_directory)
+
+
+def _clean_completed_job(manifest, ws, active_dirs, job_directory=None):
+    job_id = manifest.job_id
+    if manifest.status != "completed" or not manifest.output_video_path:
         return 0
     recorded_dir = manifest.effective_config.get("output_dir")
     if not recorded_dir:
@@ -85,11 +107,14 @@ def clean_completed_job_intermediate_files(job_id: str, workspace_dir: str | Pat
     if (not job_dir.is_relative_to(ws) or job_dir == ws or not job_dir.is_dir()
             or (job_directory and Path(job_directory).resolve() != job_dir)):
         return 0
-    for other in manifests:
-        if (other.job_id != job_id and other.status != "completed"
-                and other.effective_config.get("output_dir")
-                and Path(other.effective_config["output_dir"]).resolve() == job_dir):
-            return 0
+    if job_dir in active_dirs or any(p in active_dirs for p in job_dir.parents):
+        return 0
+    # Most old jobs have no scratch left. Avoid probing and hashing their deliveries.
+    suffixes = tuple(pattern[1:] for pattern in INTERMEDIATE_FILE_PATTERNS)
+    scratch = [p for p in job_dir.rglob("*") if p.name.lower().endswith(suffixes)]
+    finals = list(job_dir.glob("final_*.mp4"))
+    if not (scratch or finals) or not _verified_delivery(manifest):
+        return 0
 
     protected = {Path(manifest.video_path).resolve(), Path(manifest.output_video_path).resolve()}
     for stage in manifest.stages.values():
@@ -100,25 +125,25 @@ def clean_completed_job_intermediate_files(job_id: str, workspace_dir: str | Pat
                 elif isinstance(artifact, (str, Path)):
                     protected.add(Path(artifact).resolve())
     freed_bytes = 0
-    for pattern in INTERMEDIATE_FILE_PATTERNS:
-        for path in job_dir.rglob(pattern):
-            try:
-                if not path.is_file() or path.resolve() in protected or not path.resolve().is_relative_to(job_dir):
-                    continue
-                size = path.stat().st_size
-                if not delivery_ledger.safe_delete(
-                    path, roots=[job_dir], reason="cleanup_intermediate", job_id=job_id,
-                    workspace=ws, expected_size=size,
-                ):
-                    continue
-                freed_bytes += size
-            except OSError:
+    for path in scratch:
+        try:
+            resolved = path.resolve()
+            if (not path.is_file() or path.is_symlink() or resolved in protected
+                    or not resolved.is_relative_to(job_dir) or any(p in active_dirs for p in resolved.parents)):
                 continue
+            size = path.stat().st_size
+            if delivery_ledger.safe_delete(
+                path, roots=[job_dir], reason="cleanup_intermediate", job_id=job_id,
+                workspace=ws, expected_size=size,
+            ):
+                freed_bytes += size
+        except OSError:
+            continue
 
     # A workspace render is redundant only after the delivered copy matches it.
-    for path in job_dir.glob("final_*.mp4"):
+    for path in finals:
         try:
-            if (path.resolve() == Path(manifest.output_video_path).resolve()
+            if (path.is_symlink() or path.resolve() == Path(manifest.output_video_path).resolve()
                     or path.resolve() == Path(manifest.video_path).resolve()
                     or not path.resolve().is_relative_to(job_dir)):
                 continue
@@ -138,18 +163,24 @@ def clean_completed_job_intermediate_files(job_id: str, workspace_dir: str | Pat
     return freed_bytes
 
 
-def clean_stale_workspace_jobs(workspace_dir: str | Path, max_age_hours: float = 24.0) -> int:
+def clean_stale_workspace_jobs(workspace_dir: str | Path, max_age_hours: float = 24.0, *, _manifests=None) -> int:
     """Only completed manifests older than the retention period may be cleaned."""
     now = time.time()
-    return sum(clean_completed_job_intermediate_files(m.job_id, workspace_dir)
-               for m in _job_manifests(workspace_dir)
+    ws = Path(workspace_dir).resolve()
+    manifests = _job_manifests(ws) if _manifests is None else _manifests
+    if not manifests:
+        return 0
+    active_dirs = _active_job_dirs(manifests)
+    return sum(_clean_completed_job(m, ws, active_dirs) for m in manifests
                if m.status == "completed" and now - m.updated_at > max_age_hours * 3600)
 
 
 def clean_stale_downloads(
     downloads_dir: str | Path,
     max_age_days: float = 2.0,
-    min_free_gb: float = 40.0
+    min_free_gb: float = 40.0,
+    *,
+    _manifests=None,
 ) -> int:
     """
     Dọn dẹp các tệp video tải thô trong downloads_dir.
@@ -165,7 +196,7 @@ def clean_stale_downloads(
 
     files = []
     for f in dl_path.iterdir():
-        if f.is_file():
+        if f.is_file() and not f.is_symlink():
             try:
                 st = f.stat()
                 files.append((st.st_mtime, st.st_size, f))
@@ -176,23 +207,38 @@ def clean_stale_downloads(
     files.sort(key=lambda x: x[0])
 
     # Raw media belonging to unfinished jobs or queued requests must remain resumable.
-    manifests = _job_manifests(dl_path.parent)
-    protected = {Path(m.video_path).resolve() for m in manifests if m.status != "completed"}
-    eligible = {Path(m.video_path).resolve(): m.video_fingerprint
-                for m in manifests if _verified_delivery(m)}
+    if not files:
+        return 0
+    manifests = _job_manifests(dl_path.parent) if _manifests is None else _manifests
+    if manifests is None:
+        return 0
+    protected = set()
+    eligible = defaultdict(list)
+    for manifest in manifests:
+        source = Path(manifest.video_path).resolve()
+        if manifest.status != "completed":
+            protected.add(source)
+        else:
+            eligible[source].append(manifest)
     try:
-        import json
-        for snapshot in (dl_path.parent / "telegram_queue.json",
-                         dl_path.parent / "bot_system" / "telegram_queue.json"):
+        for directory in (dl_path.parent, dl_path.parent / "bot_system"):
+            jobs = []
+            snapshot = directory / "telegram_queue.json"
             if snapshot.is_file():
                 data = json.loads(snapshot.read_text(encoding="utf-8-sig"))
-                jobs = list(data.get("items") or []) + [data.get("active_job") or {}]
-                for job in jobs:
-                    if isinstance(job, dict):
-                        source = (job.get("resume_state") or {}).get("source_path")
-                        if source:
-                            protected.add(Path(source).resolve())
-    except (OSError, ValueError, TypeError):
+                if not isinstance(data.get("items"), list):
+                    return 0
+                jobs.extend(data["items"])
+                jobs.append(data.get("active_job") or {})
+            retry = directory / "telegram_retry_state.json"
+            if retry.is_file():
+                state = json.loads(retry.read_text(encoding="utf-8-sig"))
+                jobs.extend(record["job"] for record in state["jobs"].values())
+            for job in jobs:
+                for source in (job.get("video_path"), (job.get("resume_state") or {}).get("source_path")):
+                    if source:
+                        protected.add(Path(source).resolve())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return 0
 
     for mtime, size, file_path in files:
@@ -215,8 +261,9 @@ def clean_stale_downloads(
         # Xóa file video thô nếu đã cũ hoặc ổ đĩa sắp đầy
         if (is_stale or is_disk_low) and file_path.resolve() in eligible:
             try:
-                from v1_checkpoint import fingerprint
-                if fingerprint(file_path) != eligible[file_path.resolve()]:
+                source_hash = fingerprint(file_path)
+                if not any(m.video_fingerprint == source_hash and _verified_delivery(m)
+                           for m in eligible[file_path.resolve()]):
                     continue
                 if not delivery_ledger.safe_delete(
                     file_path, roots=[dl_path], reason="cleanup_stale_download",
@@ -247,8 +294,12 @@ def run_full_retention_maintenance(
     dl = Path(downloads_dir) if downloads_dir else ws / "downloads"
     before_free = get_disk_free_gb(ws)
 
-    ws_freed = clean_stale_workspace_jobs(ws, max_age_hours=24.0)
-    dl_freed = clean_stale_downloads(dl, max_age_days=2.0, min_free_gb=min_free_gb)
+    manifests = _job_manifests(ws)
+    if manifests is None:
+        return {"status": "skipped", "reason": "incomplete_manifest_inventory", "freed_bytes": 0}
+    ws_freed = clean_stale_workspace_jobs(ws, max_age_hours=24.0, _manifests=manifests)
+    dl_freed = clean_stale_downloads(dl, max_age_days=2.0, min_free_gb=min_free_gb,
+                                    _manifests=manifests if dl.parent.resolve() == ws.resolve() else None)
     after_free = get_disk_free_gb(ws)
 
     total_freed_gb = (ws_freed + dl_freed) / (1024 ** 3)

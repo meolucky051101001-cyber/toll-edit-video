@@ -1,10 +1,9 @@
 """Speech preservation invariants shared by direct, clustered and resumed jobs."""
 import copy
-import logging
 import math
 import os
 
-log = logging.getLogger(__name__)
+from config.env import env_flag
 
 # Match the final QC measurement: a cue may not run into the next cue.
 # Allow 35 milliseconds for decoder rounding in the shared QC contract.
@@ -46,7 +45,7 @@ def vietnamese_spoken_seconds(text):
     return max(len(text.split()), len(spoken.split())) * VI_SECONDS_PER_WORD
 
 
-def natural_speed_limit(value=None):
+def natural_speed_limit(value=None, *, allow_emergency=False):
     """Resolve the configured ceiling without exceeding Tool V1's speed range."""
     if value is None:
         value = os.getenv("V1_MAX_NATURAL_SPEED", str(MAX_NATURAL_SPEED))
@@ -56,7 +55,7 @@ def natural_speed_limit(value=None):
         raise SpeechTimingError("Speech speed limit must be between 1.00x and 1.75x") from exc
     if not math.isfinite(speed) or speed < MIN_NATURAL_SPEED:
         raise SpeechTimingError("Speech speed limit must be between 1.00x and 1.75x")
-    return min(speed, MAX_EMERGENCY_SPEED)
+    return min(speed, MAX_EMERGENCY_SPEED if allow_emergency else MAX_NATURAL_SPEED)
 
 
 def load_audio(path):
@@ -81,6 +80,8 @@ def validate_speech_timeline(dubs, total_duration=None, measure=None, max_speed=
     Keep audio artifacts intact so a failed fit can be regenerated for retry.
     """
     max_speed = natural_speed_limit(max_speed)
+    if env_flag("V1_ALLOW_EMERGENCY_SPEED", False):
+        max_speed = MAX_EMERGENCY_SPEED
     if boundary_tolerance is None:
         boundary_tolerance = BOUNDARY_TOLERANCE_S
     if not math.isfinite(boundary_tolerance) or boundary_tolerance < 0:
@@ -105,12 +106,8 @@ def validate_speech_timeline(dubs, total_duration=None, measure=None, max_speed=
                 "shorten translation before mixing"
             )
         speed = float(dub.get("speed_ratio", 1.0))
-        if not math.isfinite(speed) or speed < MIN_NATURAL_SPEED - 1e-9 or speed > MAX_EMERGENCY_SPEED + 1e-9:
+        if not math.isfinite(speed) or speed < MIN_NATURAL_SPEED - 1e-9 or speed > max_speed + 1e-9:
             raise SpeechTimingError(f"Invalid speech speed at cue {dub.get('index')}")
-        if speed > max_speed + 1e-9:
-            log.info("[SPEECH_GUARD] Cue %s speed %.2fx normalized to ceiling %.2fx for timeline contract",
-                     dub.get("index"), speed, max_speed)
-            dub["speed_ratio"] = max_speed
     return ordered
 
 

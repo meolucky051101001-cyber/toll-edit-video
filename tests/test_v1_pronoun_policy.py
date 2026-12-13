@@ -2,12 +2,14 @@ import asyncio
 import os
 import tempfile
 import unittest
+import wave
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from backend.ai import v1_pronoun_policy as pp
+from backend.ai import v1_voice_cache, vieneu_tts_service
 from backend.ai import voice_cloning
 
 CATALOG = [
@@ -69,6 +71,28 @@ class ApplyPolicyTests(unittest.TestCase):
 
 
 class GenerateSingleTtsTests(unittest.TestCase):
+    def test_cached_and_fresh_audio_keep_technical_display_text(self):
+        original = "GPU RTX4070 8GB"
+        cue = SimpleNamespace(index=1, start=timedelta(), end=timedelta(seconds=8), content=original)
+
+        async def synthesize(text, output, **kwargs):
+            with wave.open(str(output), "wb") as audio:
+                audio.setparams((1, 2, 8000, 0, "NONE", ""))
+                audio.writeframes(b"\x80\x03" * 8000)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(v1_voice_cache, "GLOBAL_CACHE_DIR", Path(tmp) / "cache"), \
+                mock.patch.object(vieneu_tts_service, "generate_tts_vieneu", side_effect=synthesize) as provider:
+            for subdir in ("one", "two"):
+                result, = asyncio.run(voice_cloning.generate_dubbing_audio(
+                    [cue], str(Path(tmp) / subdir), "vieneu", "vieneu-trucly", video_duration=8))
+                self.assertEqual(result["display_text"], original)
+                self.assertEqual(result["content"], original)
+                self.assertEqual(result["spoken_text"], "G P U R T X 40 70 8 ghi")
+                self.assertEqual(cue.content, original)
+            provider.assert_awaited_once()
+            self.assertEqual(provider.await_args.args[0], result["spoken_text"])
+
     def _run(self, voice):
         spoken = []
 

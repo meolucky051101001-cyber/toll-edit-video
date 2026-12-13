@@ -292,9 +292,9 @@ def _held_tracking_blocks(segments, video_duration=None):
 def sync_and_clamp_subtitles(translated_segments, dubbing_audio_files=None):
     """
     Đồng bộ thời lượng phụ đề chuẩn xác theo giọng đọc thực tế và chống đè chéo (Anti-Overlap).
-    - Cập nhật seg.end theo độ dài thực tế của file âm thanh TTS
+    - Dùng thời điểm và thời lượng thực sau khi TTS dời câu để tránh chồng tiếng.
     - Đảm bảo phụ đề câu trước kết thúc trước câu sau ít nhất 0.05s
-    - TUYỆT ĐỐI KHÔNG dịch chuyển next_seg.start về sau vì âm thanh TTS bắt đầu tại next_seg.start.
+    - Không dịch chuyển các mốc OCR gốc theo giọng đọc.
     """
     import datetime
     if not translated_segments:
@@ -302,18 +302,18 @@ def sync_and_clamp_subtitles(translated_segments, dubbing_audio_files=None):
 
     # 1. Đồng bộ end time theo độ dài thực tế của file âm thanh TTS
     if dubbing_audio_files:
-        audio_dur_map = {}
+        audio_by_index = {}
         for audio_info in dubbing_audio_files:
             if isinstance(audio_info, dict):
                 idx = audio_info.get("index")
                 actual_duration = audio_info.get("actual_audio_duration") or audio_info.get("duration", 0)
                 if idx is not None and actual_duration > 0:
-                    audio_dur_map[idx] = float(actual_duration)
+                    audio_by_index[idx] = (audio_info.get("start"), float(actual_duration))
 
         for seg in translated_segments:
             seg_idx = getattr(seg, "index", None) if not isinstance(seg, dict) else seg.get("index")
-            if seg_idx in audio_dur_map:
-                actual_dur = audio_dur_map[seg_idx]
+            if seg_idx in audio_by_index:
+                actual_start, actual_dur = audio_by_index[seg_idx]
                 is_vis = _is_visual_segment(seg)
                 if isinstance(seg, dict):
                     start_s = float(seg.get("start", 0.0))
@@ -323,6 +323,16 @@ def sync_and_clamp_subtitles(translated_segments, dubbing_audio_files=None):
                     start_s = seg.start.total_seconds()
                     orig_end_s = seg.end.total_seconds()
                     raw_tracks = getattr(seg, "tracking_blocks", None) or []
+                if actual_start is not None:
+                    start_s = float(actual_start)
+                    if not math.isfinite(start_s) or start_s < 0:
+                        raise ValueError(f"Invalid audio start for cue {seg_idx}")
+                    if isinstance(seg, dict):
+                        seg["start"] = start_s
+                        seg["speech_start_sec"] = start_s
+                    else:
+                        seg.start = timedelta(seconds=start_s)
+                        seg.speech_start_sec = start_s
                 tts_end_s = start_s + actual_dur
                 target_end_s = tts_end_s
                 if not is_vis and raw_tracks:
@@ -366,7 +376,8 @@ def sync_and_clamp_subtitles(translated_segments, dubbing_audio_files=None):
 
     if dubbing_audio_files:
         for seg in translated_segments:
-            if _is_visual_segment(seg) or _verified_geometry(seg):
+            if (_is_visual_segment(seg) or _verified_geometry(seg)
+                    or _block_value(seg, "speech_start_sec", None) is not None):
                 # Visual OCR cues keep the exact on-screen lifetime of the
                 # burned-in caption; only speech/text timing may stretch.
                 continue
@@ -641,7 +652,8 @@ def _align_ass_source_pages(dialogue_segments, video_duration):
                 original_tracks and not seg.tracking_blocks
             ):
                 seg.best_block = None
-            if seg.tracking_blocks and not _verified_geometry(seg):
+            if (seg.tracking_blocks and not _verified_geometry(seg)
+                    and getattr(seg, "speech_start_sec", None) is None):
                 first_b = seg.tracking_blocks[0]
                 b_start = float(_block_value(first_b, "start", seg.start.total_seconds()))
                 s_start = seg.start.total_seconds()
@@ -658,7 +670,8 @@ def _align_ass_source_pages(dialogue_segments, video_duration):
             groups.append((source_id, []))
         groups[-1][1].append(seg)
     for _, pages in groups:
-        if all(_verified_geometry(page) for page in pages):
+        if all(_verified_geometry(page) or getattr(page, "speech_start_sec", None) is not None
+               for page in pages):
             # Source masks have their own lifetime. Confirmed observations must
             # not extend translated dialogue into a period without speech.
             continue
@@ -694,7 +707,8 @@ def _align_ass_source_pages(dialogue_segments, video_duration):
                 pages[-1].end = timedelta(seconds=held_end)
     for i in range(len(groups) - 1):
         boundary = groups[i + 1][1][0].start
-        if any(_verified_geometry(page) for page in groups[i][1] + groups[i + 1][1]):
+        if any(_verified_geometry(page) or getattr(page, "speech_start_sec", None) is not None
+               for page in groups[i][1] + groups[i + 1][1]):
             for page in groups[i][1]:
                 if _is_visual_segment(page):
                     continue
@@ -951,21 +965,70 @@ def _ass_segment_events(seg, held_tracks, seg_s, seg_e, c):
             ],
             key=lambda b: (float(_block_value(b, "start", seg_s)), float(_block_value(b, "end", seg_e))),
         )
-        runs = []
+
+        def _merge_spans(spans):
+            merged = []
+            for a, b in sorted(spans):
+                if b <= a:
+                    continue
+                if merged and a <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+                else:
+                    merged.append((a, b))
+            return merged
+
+        def _subtract_spans(spans, covered):
+            rem = list(spans)
+            for cs, ce in covered:
+                nxt = []
+                for a, b in rem:
+                    if ce <= a or cs >= b:
+                        nxt.append((a, b))
+                    else:
+                        if a < cs:
+                            nxt.append((a, cs))
+                        if ce < b:
+                            nxt.append((ce, b))
+                rem = nxt
+            return rem
+
+        band_clusters = []
         for b in ov_cands:
-            b_y1 = float(_block_value(b, "y_pct", 0.0))
-            b_y2 = float(_block_value(b, "max_y_pct", 0.0))
-            b_cy = (b_y1 + b_y2) * 0.5
-            b_ov = min(seg_e, float(_block_value(b, "end", seg_e))) - max(seg_s, float(_block_value(b, "start", seg_s)))
-            if not runs:
-                runs.append([b])
-                continue
-            cur_run = runs[-1]
-            run_cy = sum((float(_block_value(x, "y_pct", 0.0)) + float(_block_value(x, "max_y_pct", 0.0))) * 0.5 for x in cur_run) / len(cur_run)
-            if abs(b_cy - run_cy) <= 0.045:
-                cur_run.append(b)
-            elif b_ov >= 0.25:
-                runs.append([b])
+            b_cy = (float(_block_value(b, "y_pct", 0.0)) + float(_block_value(b, "max_y_pct", 0.0))) * 0.5
+            placed = False
+            for grp in band_clusters:
+                grp_cy = sum((float(_block_value(x, "y_pct", 0.0)) + float(_block_value(x, "max_y_pct", 0.0))) * 0.5 for x in grp) / len(grp)
+                if abs(b_cy - grp_cy) <= 0.045:
+                    grp.append(b)
+                    placed = True
+                    break
+            if not placed:
+                band_clusters.append([b])
+
+        band_infos = []
+        for grp in band_clusters:
+            spans = _merge_spans(
+                (max(seg_s, float(_block_value(x, "start", seg_s))), min(seg_e, float(_block_value(x, "end", seg_e))))
+                for x in grp
+            )
+            cov_s = sum(b - a for a, b in spans)
+            avg_w = sum(max(0.0, float(_block_value(x, "max_x_pct", 1.0)) - float(_block_value(x, "x_pct", 0.0))) for x in grp) / len(grp)
+            avg_cx = sum((float(_block_value(x, "x_pct", 0.0)) + float(_block_value(x, "max_x_pct", 1.0))) * 0.5 for x in grp) / len(grp)
+            band_infos.append((grp, spans, (round(cov_s, 4), round(avg_w, 4), -round(abs(avg_cx - 0.5), 4))))
+
+        band_infos.sort(key=lambda item: item[2], reverse=True)
+        covered_spans = []
+        kept_bands = []
+        for grp, spans, _ in band_infos:
+            exclusive = _subtract_spans(spans, covered_spans)
+            excl_s = sum(b - a for a, b in exclusive)
+            if not kept_bands or excl_s >= 0.25:
+                first_t = exclusive[0][0] if exclusive else spans[0][0]
+                kept_bands.append((first_t, grp))
+                covered_spans = _merge_spans(covered_spans + spans)
+        kept_bands.sort(key=lambda item: item[0])
+        runs = [grp for _, grp in kept_bands]
+        run_starts = [first_t for first_t, _ in kept_bands]
 
         def _envelope_anchor(group):
             base = max(group, key=_anchor_score)
@@ -990,7 +1053,7 @@ def _ass_segment_events(seg, held_tracks, seg_s, seg_e, c):
         cur_left = seg_s
         for idx_r, grp in enumerate(runs):
             if idx_r + 1 < len(runs):
-                raw_cut = float(_block_value(runs[idx_r + 1][0], "start", seg_e))
+                raw_cut = run_starts[idx_r + 1]
                 cut = max(cur_left + 0.15, min(seg_e - 0.15, raw_cut))
             else:
                 cut = seg_e

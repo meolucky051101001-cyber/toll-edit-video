@@ -37,6 +37,21 @@ class TelegramBulkTests(unittest.IsolatedAsyncioTestCase):
     def update(self, **fields):
         return SimpleNamespace(message=SimpleNamespace(chat_id=123, reply_text=AsyncMock(), **fields))
 
+    async def test_write_failure_does_not_acknowledge_or_partially_admit_a_batch(self):
+        await self.queue.put({"job_id": "active"})
+        await self.queue.get()
+        before = self.snapshot.read_bytes()
+        update = self.update(text="https://example.com/first\nhttps://example.com/second")
+        with patch.object(monitor, "atomic_write_json", side_effect=OSError("disk full")):
+            await bot.handle_message(update, None)
+        self.assertIn("Chưa nhận video", update.message.reply_text.call_args.args[0])
+        self.assertEqual(self.snapshot.read_bytes(), before)
+        self.assertTrue(self.queue.empty())
+        self.assertEqual(bot.queue_counter, 0)
+        self.assertEqual(self.queue.active_job["job_id"], "active")
+        self.queue.task_done()
+        await asyncio.wait_for(self.queue.join(), timeout=1)
+
     async def test_100_links_persist_together_and_resume_in_order(self):
         urls = [f"https://www.douyin.com/video/{index:06d}" for index in range(100)]
         message = "\n".join(urls + [urls[18]])
@@ -87,7 +102,8 @@ class TelegramBulkTests(unittest.IsolatedAsyncioTestCase):
             fail = stack.enter_context(patch.object(tracker, "fail_batch", side_effect=fail_batch))
             release = stack.enter_context(patch.object(tracker, "release_batch"))
             stack.enter_context(patch("gc.collect"))
-            stack.enter_context(patch("torch.cuda.is_available", return_value=False))
+            stack.enter_context(patch.dict("sys.modules", {"torch": SimpleNamespace(
+                cuda=SimpleNamespace(is_available=lambda: False))}))
             worker = asyncio.create_task(bot.video_worker())
             try:
                 await asyncio.wait_for(recovered.join(), timeout=60)

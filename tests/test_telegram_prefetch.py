@@ -130,7 +130,7 @@ class TelegramPrefetchTests(unittest.IsolatedAsyncioTestCase):
             task = bot._schedule_next_download_prefetch()
             await asyncio.wait_for(asyncio.to_thread(download_started.wait, 2), timeout=3)
             worker = asyncio.create_task(bot._process_telegram_job(job))
-            await prepared.wait()
+            await asyncio.wait_for(prepared.wait(), timeout=5)
             finish_download.set()
             result = await worker
 
@@ -174,7 +174,7 @@ class TelegramPrefetchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(bot, "_download_job_source", side_effect=wait_for_release):
             os.environ["V1_TELEGRAM_PREFETCH_DEPTH"] = "2"
             first_task = bot._schedule_next_download_prefetch()
-            await started.wait()
+            await asyncio.wait_for(started.wait(), timeout=5)
             self.assertIsNone(bot._schedule_next_download_prefetch())
             release.set()
             await first_task

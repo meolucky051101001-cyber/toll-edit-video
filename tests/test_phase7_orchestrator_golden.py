@@ -129,6 +129,8 @@ class OrchestratorGoldenTests(unittest.IsolatedAsyncioTestCase):
         def voice(**kwargs):
             self.events.append("voice")
             payload = {"voice_source": "fixture", "voice_param": "fixture", "voice_label": "Fixture"}
+            if hasattr(self, "detected_gender"):
+                payload["detected_gender"] = self.detected_gender
             (self.output / "voice_lock.json").write_text(json.dumps(payload), encoding="utf-8")
             return payload
 
@@ -209,6 +211,33 @@ class OrchestratorGoldenTests(unittest.IsolatedAsyncioTestCase):
             self.source, "golden_fixture", output_dir=self.output, delivery_path=self.delivery,
             progress_callback=progress, stop_checker=lambda: False,
         )
+
+    async def test_default_delivery_follows_locked_voice_and_disabled_qc_is_not_a_pass(self):
+        self.detected_gender = "female"
+        self.harness()
+        female = self.root / "female"
+        female.mkdir()
+        with patch.dict(os.environ, {"V1_FEMALE_OUTPUT_DIR": str(female)}):
+            result = await self.orchestrator.execute_job(
+                self.source, "golden_fixture", output_dir=self.output,
+                default_delivery_dir=self.delivery.parent, overrides={"qc_policy": "OFF"},
+                stop_checker=lambda: False,
+            )
+        self.assertEqual(Path(result["final_video"]), female / "Dubbed_fixture.mp4")
+        self.assertFalse(self.delivery.exists())
+        self.assertNotIn("qc", self.events)
+        manifest = self.orchestrator.manifest_manager.load_manifest("golden_fixture")
+        self.assertEqual(manifest.status, "completed")
+        self.assertEqual(manifest.stages["quality_gate"]["status"], "skipped")
+        self.assertEqual(manifest.stages["quality_gate"]["metrics"]["policy"], "OFF")
+
+    async def test_explicit_delivery_takes_precedence_over_female_routing(self):
+        self.detected_gender = "female"
+        self.harness()
+        with patch.dict(os.environ, {"V1_FEMALE_OUTPUT_DIR": str(self.root)}):
+            result = await self.execute()
+        self.assertEqual(Path(result["final_video"]), self.delivery)
+        self.assertTrue(self.delivery.is_file())
 
     async def test_success_matches_frozen_stage_artifact_translation_and_ass_contract(self):
         self.harness()

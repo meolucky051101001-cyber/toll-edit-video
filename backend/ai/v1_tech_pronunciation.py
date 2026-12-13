@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 from config.paths import repo_root
+from .v1_pronoun_policy import apply_voice_address_policy
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ def normalize_text_for_tts(text: str) -> str:
     # Tránh để TTS đọc "1067778" thành "một triệu không trăm sáu mươi bảy nghìn..." (15 âm tiết gây tràn khung đọc)
     res = re.sub(r'\b1688\b', '16 88', res)
     res = re.sub(
-        r'(?<![.,\d])\b(\d{5,12})\b(?![.,\d]|\s*(?:đ|đồng|k|nghìn|ngàn|triệu|tỷ|vnd|usd|%|fps|hz|mah|w)\b)',
+        r'(?<!\bai [3579] )(?<![.,\d])\b(\d{5,12})\b(?![.,\d]|\s*(?:đ|đồng|k|nghìn|ngàn|triệu|tỷ|vnd|usd|%|fps|hz|mah|w)\b)',
         lambda m: ' '.join(m.group(1)),
         res,
         flags=re.I,
@@ -134,3 +135,9 @@ def normalize_text_for_tts(text: str) -> str:
     # 7. Dọn dẹp khoảng trắng thừa
     res = re.sub(r'\s+', ' ', res).strip()
     return res
+
+
+def prepare_voice_text(text: str, source: str, voice: str) -> tuple[str, str]:
+    """Address changes belong in both tracks; pronunciation expansions are speech only."""
+    display = apply_voice_address_policy(text.strip(), source, voice)
+    return display, normalize_text_for_tts(display)

@@ -43,6 +43,33 @@ def extract_audio_from_video(video_path, output_audio_path):
         print("FFmpeg extract audio error:", e)
         return False
 
+def v1_output_fps_cap(source_fps):
+    """Return the capped output frame rate, or None to keep the source rate."""
+    from config.env import env_float
+    cap = env_float("V1_MAX_OUTPUT_FPS", 60.0)
+    fps = float(source_fps or 0.0)
+    if cap <= 0 or fps <= cap + 0.5:
+        return None
+    if cap >= 60 and abs(fps / 30 - round(fps / 30)) < 0.02 and abs(fps / 60 - round(fps / 60)) >= 0.02:
+        return 30.0
+    return float(cap)
+
+
+def v1_output_size(width, height):
+    """Scale sources above 1080p down to a 1080 short side (NVENC H.264 max 4096 px)."""
+    from config.env import env_int
+    short_cap = env_int("V1_MAX_OUTPUT_SHORT_SIDE", 1080)
+    width, height = int(width), int(height)
+    ratio = 1.0
+    if short_cap > 0 and min(width, height) > short_cap:
+        ratio = short_cap / min(width, height)
+    if max(width, height) * ratio > 4096:
+        ratio = 4096 / max(width, height)
+    if ratio >= 1.0:
+        return width, height
+    return int(width * ratio) // 2 * 2, int(height * ratio) // 2 * 2
+
+
 def separate_vocals_demucs(
     input_audio_path,
     output_dir,
@@ -746,6 +773,9 @@ def process_video(
         #    Đồng thời burn phụ đề trực tiếp lên foreground [v2] ở độ phân giải gốc để khớp 100% tọa độ che OCR tiếng Trung.
         orig_w, orig_h = w, h
         is_already_9_16 = abs((orig_w / orig_h) - (9.0 / 16.0)) <= 0.035
+        output_fps = v1_output_fps_cap(source_video.fps)
+        if output_fps:
+            logger.info("V1 output fps capped %.3f -> %g", source_video.fps, output_fps)
 
         # Chuẩn bị subtitle filter (hỗ trợ solid_box, adaptive_box, localized_blur và frosted_blur)
         cover_style = str(kwargs.get("subtitle_cover_style") or os.getenv("V1_SUBTITLE_COVER_STYLE", "")).strip().lower()
@@ -807,12 +837,14 @@ def process_video(
             source_duration = float(getattr(source_video, "duration", 0.0) or 0.0)
             if source_duration > 0 and encode_seconds > 0:
                 render_metrics["realtime_factor"] = round(source_duration / encode_seconds, 3)
-            source_fps = float(getattr(source_video, "fps", 0.0) or 0.0)
-            if source_fps > 0 and source_duration > 0 and encode_seconds > 0:
+            effective_fps = float(output_fps or getattr(source_video, "fps", 0.0) or 0.0)
+            if effective_fps > 0 and source_duration > 0 and encode_seconds > 0:
                 render_metrics["render_fps"] = round(
-                    source_fps * source_duration / encode_seconds,
+                    effective_fps * source_duration / encode_seconds,
                     3,
                 )
+            if output_fps:
+                render_metrics["output_fps"] = output_fps
             metrics.update(render_metrics)
 
         def _build_sub_filter(fw: int, fh: int, extra_post_blur: str = "") -> str:
@@ -917,10 +949,14 @@ def process_video(
             tail_pad_seconds = 0.0
 
         if not is_already_9_16:
-            delogo_filters = _build_delogo_filters(orig_w, orig_h)
-            pre_items = ["format=yuv420p"] + delogo_filters
+            pre_w, pre_h = v1_output_size(orig_w, orig_h)
+            pre_scale = [f"scale={pre_w}:{pre_h}"] if (pre_w, pre_h) != (orig_w, orig_h) else []
+            if pre_scale:
+                logger.info("V1 output size capped before 9:16 canvas: %dx%d -> %dx%d", orig_w, orig_h, pre_w, pre_h)
+            delogo_filters = _build_delogo_filters(pre_w, pre_h)
+            pre_items = ["format=yuv420p"] + pre_scale + delogo_filters
             pre_split = ",".join(pre_items) + ","
-            sub_filter = _build_sub_filter(orig_w, orig_h, extra_post_blur=tail_pad_filter)
+            sub_filter = _build_sub_filter(pre_w, pre_h, extra_post_blur=tail_pad_filter)
             bg_tpad = (tail_pad_filter + ",") if tail_pad_filter else ""
             wm_part_landscape = ""
             # Tích hợp Watermark bản quyền nếu bật trong cài đặt Canvas
@@ -941,7 +977,7 @@ def process_video(
                 f"[v2]{sub_filter},scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p{wm_part_landscape}"
             )
-            gpu_blur_w, gpu_blur_h = orig_w, orig_h
+            gpu_blur_w, gpu_blur_h = pre_w, pre_h
             gpu_pre_vf = ",".join(pre_items)
             fg_post_sub = ((tail_pad_filter + ",") if tail_pad_filter else "") + base_sub_filter
             gpu_post_vf = (
@@ -956,14 +992,11 @@ def process_video(
             logger.info("Chuyển đổi video không phải 9:16 sang khung dọc 9:16 với nền mờ: %dx%d -> 1080x1920", orig_w, orig_h)
         else:
             filter_parts = []
-            max_dim = max(w, h)
-            if max_dim > 3840 or min(w, h) > 2160 or max_dim > 4096:
-                ratio = min(1080.0 / min(w, h), 1920.0 / max_dim)
-                target_w = int(w * ratio) // 2 * 2
-                target_h = int(h * ratio) // 2 * 2
+            target_w, target_h = v1_output_size(w, h)
+            if (target_w, target_h) != (w, h):
                 filter_parts.append(f"scale={target_w}:{target_h}")
                 w, h = target_w, target_h
-                logger.info("NVENC H.264 bounds enforced: scaled %dx%d -> %dx%d", orig_w, orig_h, w, h)
+                logger.info("V1 output size capped: scaled %dx%d -> %dx%d", orig_w, orig_h, w, h)
             else:
                 logger.info("Video dọc 9:16 giữ nguyên kích thước gốc: %dx%d", w, h)
 
@@ -1003,6 +1036,8 @@ def process_video(
             gpu_post_vf = ",".join(gpu_post_parts)
 
             filter_complex = ",".join(filter_parts)
+        if output_fps:
+            filter_complex = f"fps={output_fps:g}," + filter_complex
         
         video_bitrate_kbps = 8000
         maxrate_kbps = 12000
@@ -1064,6 +1099,7 @@ def process_video(
                             filter_threads=filter_threads,
                             tail_pad_seconds=tail_pad_seconds,
                             deadline=render_deadline,
+                            output_fps=output_fps,
                         )
                         if gpu_ok:
                             _record_render_metrics(
@@ -1148,7 +1184,7 @@ def process_video(
                     timeout=command_timeout,
                 )
                 if proc.returncode == 0 and os.path.exists(output_video_path) and os.path.getsize(output_video_path) > 10000:
-                    validate_kwargs = {"require_audio": True, "expected_size": (w, h)}
+                    validate_kwargs = {"require_audio": True, "expected_size": (w, h), "expected_fps": output_fps}
                     if tail_pad_seconds > 0.0:
                         validate_kwargs["allowed_tail_pad"] = tail_pad_seconds
                     validate_video_output(output_video_path, source_video, **validate_kwargs)

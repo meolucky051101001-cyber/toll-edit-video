@@ -126,7 +126,7 @@ def test_freeze_pads_video_and_delays_audio():
     g = _build_timeline_filter_graph([_clip(0, 10, freeze=2)], has_audio=True)
     assert g["total_dur"] == 12.0
     joined = _joined(g)
-    assert "tpad=start_duration=2.000:start_mode=add" in joined
+    assert "tpad=start_duration=2.000:start_mode=clone" in joined
     assert "adelay=2000:all=1" in joined
 
 
@@ -163,10 +163,10 @@ def test_retime_subtitles_with_speed():
     assert out[0]["text"] == "xin chao"
 
 
-def test_retime_subtitles_with_freeze_offset():
+def test_retime_subtitles_holds_active_cue_during_freeze():
     subs = [{"start": 0.0, "end": 2.0, "text": "a"}]
     out = _retime_subtitles_to_timeline(subs, [], [_clip(0, 10, freeze=1)])
-    assert out[0]["start"] == 1.0 and out[0]["end"] == 3.0
+    assert out[0]["start"] == 0.0 and out[0]["end"] == 3.0
 
 
 def test_retime_subtitles_skips_cut_region():

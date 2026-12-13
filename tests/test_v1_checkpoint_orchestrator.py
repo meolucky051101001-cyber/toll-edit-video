@@ -27,7 +27,7 @@ class CheckpointOrchestratorTests(unittest.TestCase):
             orch = object.__new__(V1Orchestrator)
             orch.manifest_manager = SimpleNamespace(verify_manifest_resumability=lambda _: (
                 True, "completed", {"verified_stages": list(STAGES_ORDER)}))
-            for version in (3, 4):
+            for version in (3, 4, 5):
                 with self.subTest(version=version):
                     context = SimpleNamespace(job_id="speech-cache", out_dir=Path(tmp_dir),
                         manifest=SimpleNamespace(routing_snapshot={"metadata": {"duration_s": 10.}}),
@@ -36,7 +36,7 @@ class CheckpointOrchestratorTests(unittest.TestCase):
                             "geometry_version": OCR_GEOMETRY_VERSION}}):
                         method(orch, context, True)
                     expected = (STAGES_ORDER[:STAGES_ORDER.index("ai_tts")]
-                                if version == 3 else STAGES_ORDER)
+                                if version < 5 else STAGES_ORDER)
                     self.assertEqual(context.verified_stages, expected)
                     self.assertIn("ai_translation", context.verified_stages)
 

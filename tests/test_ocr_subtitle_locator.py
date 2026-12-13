@@ -362,6 +362,35 @@ class ChineseSubtitleLocatorTests(unittest.TestCase):
         self.assertIn(7, selected.selected_by_segment)
         self.assertEqual(selected.selected_by_segment[7]["text"], "沉浸式开箱")
 
+    def test_isolated_english_and_homophone_cues_rescued_with_established_band(self):
+        speech = {
+            1: "毕竟拖钓不太适用于此时的鱼况",
+            2: "哎呀",
+            3: "gotcha",
+            4: "哎呀",
+            5: "可以这个做法还不错",
+            6: "看看看I want to sleep",
+            7: "You want to sleep?",
+            8: "船长的老婆都还没开吃就想睡觉",
+        }
+        detections = [
+            block(1, "毕竟拖钓不太适用于此时的鱼况", 0.21, 0.79, 0.905, 1.0, 0.99),
+            block(3, "钓到钓到", 0.40, 0.60, 0.901, 1.0, 0.99),
+            block(5, "可以这个做法还不错", 0.31, 0.69, 0.908, 1.0, 1.0),
+            block(6, "我想去睡觉", 0.39, 0.61, 0.906, 1.0, 1.0),
+            block(7, "你想去睡觉啊", 0.37, 0.63, 0.910, 0.998, 1.0),
+            block(8, "船长的老婆都还没开吃就想睡觉", 0.21, 0.79, 0.908, 1.0, 1.0),
+        ]
+
+        selected = select_chinese_subtitle_band(detections, speech, 1024, 576)
+
+        self.assertEqual(selected.mode, "asr_match")
+        self.assertIn(3, selected.selected_by_segment)
+        self.assertEqual(selected.selected_by_segment[3]["text"], "钓到钓到")
+        self.assertIn(6, selected.selected_by_segment)
+        self.assertIn(7, selected.selected_by_segment)
+        self.assertEqual(selected.selected_by_segment[7]["text"], "你想去睡觉啊")
+
 
 class SubtitleCoverGeometryTests(unittest.TestCase):
     def test_edge_to_edge_source_gets_full_white_cover_at_source_y(self):

@@ -237,6 +237,23 @@ class TelegramNetworkRetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(bot.global_queue.empty())
             self.assertEqual(self._retry_state()["jobs"], {})
 
+    async def test_due_retry_survives_failed_snapshot_and_restart(self):
+        bot.schedule_network_retry(copy.deepcopy(self.job))
+        self._make_due()
+        before = self._retry_state()
+        with patch.object(monitor, "atomic_write_json", side_effect=OSError("disk full")):
+            self.assertEqual(await bot.process_due_network_retries(now=1), 0)
+        self.assertEqual(self._retry_state(), before)
+        self.assertTrue(bot.global_queue.empty())
+        await asyncio.wait_for(bot.global_queue.join(), timeout=1)
+        bot._network_retry_jobs.clear()
+        with patch.object(bot, "global_queue", monitor.MonitoredQueue()):
+            self.assertEqual(await bot.process_due_network_retries(now=2), 1)
+            self.assertEqual(await bot.process_due_network_retries(now=3), 0)
+            saved = json.loads(monitor.SNAPSHOT.read_text(encoding="utf-8"))
+            self.assertEqual([item["job_id"] for item in saved["items"]], [self.job["job_id"]])
+            self.assertEqual(self._retry_state()["jobs"], {})
+
     async def test_due_retry_is_enqueued_once_with_same_job_id(self):
         bot.schedule_network_retry(copy.deepcopy(self.job))
         self._make_due()

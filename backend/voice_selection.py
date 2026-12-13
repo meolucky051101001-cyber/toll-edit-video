@@ -52,6 +52,7 @@ DEFAULT_CATALOG = [
     {"id": "capcut-BV075_streaming_vibrato_dsp", "label": "CapCut · Việt Méo (Hài Hước)", "source": "capcut", "param": "BV075_streaming_vibrato_dsp"},
 
     # --- VIENEU / VIE-TTS (48k Studio) ---
+    {"id": "vieneu-chimai", "label": "Vie-TTS · Chị Mai (Clone CapCut 48k)", "source": "vieneu", "param": "Chi Mai"},
     {"id": "vieneu-haidang", "label": "Vie-TTS · Hải Đăng (Nam Bắc 48k)", "source": "vieneu", "param": "Hải Đăng"},
     {"id": "vieneu-maianh", "label": "Vie-TTS · Mai Anh (Nữ Bắc 48k)", "source": "vieneu", "param": "Mai Anh"},
     {"id": "vieneu-trucly", "label": "Vie-TTS · Trúc Ly (Nữ Bắc 48k)", "source": "vieneu", "param": "Trúc Ly"},
@@ -84,14 +85,31 @@ DEFAULT_CATALOG = [
 ]
 
 
+def _merge_builtin_cloned_voices(items: list[dict]) -> list[dict]:
+    """Ensure newly added built-in cloned voices appear even with an older voice_catalog.json."""
+    existing_ids = {v.get("id") for v in items if isinstance(v, dict)}
+    result = list(items)
+    for builtin in DEFAULT_CATALOG:
+        if builtin.get("id") != "vieneu-chimai" or builtin["id"] in existing_ids:
+            continue
+        insert_idx = next(
+            (i for i, v in enumerate(result) if isinstance(v, dict) and v.get("id") == "vieneu-haidang"),
+            len(result),
+        )
+        result.insert(insert_idx, dict(builtin))
+        existing_ids.add(builtin["id"])
+    return result
+
+
 def catalog():
     cat_file = BASE / "voice_catalog.json"
     if cat_file.is_file():
         try:
             items = json.loads(cat_file.read_text(encoding="utf-8-sig"))
             if isinstance(items, list):
-                return [v for v in items if isinstance(v, dict)
-                        and v.get("source") in SUPPORTED_TTS_SOURCES]
+                filtered = [v for v in items if isinstance(v, dict)
+                            and v.get("source") in SUPPORTED_TTS_SOURCES]
+                return _merge_builtin_cloned_voices(filtered)
         except Exception:
             pass
     return [dict(v) for v in DEFAULT_CATALOG]

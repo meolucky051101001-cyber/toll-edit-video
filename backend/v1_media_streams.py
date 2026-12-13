@@ -72,7 +72,8 @@ def probe_main_video(path, timeout=10.0):
     return select_main_video(json.loads(proc.stdout))
 
 
-def validate_video_output(path, source, *, require_audio=False, expected_size=None, allowed_tail_pad=0.0):
+def validate_video_output(path, source, *, require_audio=False, expected_size=None, allowed_tail_pad=0.0,
+                          expected_fps=None):
     output = probe_main_video(path)
     expected_size = expected_size or (source.width, source.height)
     if output.video_stream_count != 1 or output.has_cover:
@@ -81,8 +82,9 @@ def validate_video_output(path, source, *, require_audio=False, expected_size=No
         raise ValueError(f"Sai kích thước video: {(output.width, output.height)} != {expected_size}")
     if require_audio and output.audio_stream_count != 1:
         raise ValueError("Video kết quả thiếu hoặc thừa luồng âm thanh lồng tiếng.")
-    if source.fps > 0 and (output.fps <= 0 or abs(output.fps - source.fps) > max(0.2, source.fps * 0.01)):
-        raise ValueError(f"Sai nhịp hình video: {output.fps:.6f}fps != {source.fps:.6f}fps")
+    ref_fps = float(expected_fps or source.fps)
+    if ref_fps > 0 and (output.fps <= 0 or abs(output.fps - ref_fps) > max(0.2, ref_fps * 0.01)):
+        raise ValueError(f"Sai nhịp hình video: {output.fps:.6f}fps != {ref_fps:.6f}fps")
     if source.duration > 0:
         tolerance = max(0.25, 2.0 / source.fps if source.fps > 0 else 0.25)
         tail_pad = max(0.0, float(allowed_tail_pad or 0.0))

@@ -9,22 +9,38 @@ khi môi trường chưa cài đặt gói vieneu nội bộ.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
+import json
 import logging
 import re
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+from config.env import env_flag
 
 logger = logging.getLogger(__name__)
 
 # Singleton Vieneu engine instance & thread-safe lock for GPU inference
 _vieneu_instance: Optional[Any] = None
 _vieneu_lock = threading.Lock()
+_chi_mai_registered = False
 
 CAPCUT_BACKUP_VOICE = "BV562_streaming"
+CLONED_CHI_MAI_VOICE_ID = "vieneu-chimai"
+CLONED_CHI_MAI_PARAM = "Chi Mai"
+CLONED_CHI_MAI_REF_PATH = Path(__file__).resolve().parents[1] / "assets" / "ref_chi_mai.wav"
+CLONED_CHI_MAI_PROFILE_PATH = Path(__file__).resolve().parents[1] / "assets" / "chi_mai_profile.json"
+CHI_MAI_CLARITY_FILTER = (
+    "highpass=f=90,"
+    "equalizer=f=280:width_type=q:width=1.2:g=-1.2,"
+    "equalizer=f=3600:width_type=q:width=1.2:g=2.0,"
+    "treble=g=1.2:f=7500,"
+    "alimiter=limit=0.88:level=disabled"
+)
 
 VIENEU_PAUSE_PROFILE = "punct-v1"
 VIENEU_MIN_CLAUSE_WORDS = 2
@@ -32,6 +48,16 @@ _CLAUSE_BREAK_RE = re.compile(r"([,;:]|[.!?…]+)(?=\s+\S)")
 
 # Curated voice catalog for Tool V1 Dashboard, Bot & Pipeline
 VIENEU_CURATED_VOICES: List[Dict[str, Any]] = [
+    {
+        "id": CLONED_CHI_MAI_VOICE_ID,
+        "label": "VieNeu · Chị Mai (Clone CapCut 48k)",
+        "source": "vieneu",
+        "param": CLONED_CHI_MAI_PARAM,
+        "gender": "female",
+        "region": "Bắc",
+        "fallback_capcut": CAPCUT_BACKUP_VOICE,
+        "description": "Nữ · Clone giọng Chị Mai CapCut chạy offline trên GPU, không độ trễ API",
+    },
     {
         "id": "vieneu-haidang",
         "label": "VieNeu · Hải Đăng (Nam Bắc 48k)",
@@ -356,8 +382,6 @@ def vieneu_pause_seconds() -> Dict[str, float]:
 
 
 def vieneu_prosody_signature() -> list:
-    from config.env import env_flag
-
     if not env_flag("V1_VIENEU_PUNCT_PAUSES", True):
         return ["off"]
     pauses = vieneu_pause_seconds()
@@ -409,6 +433,78 @@ def join_clauses_with_pauses(wavs: List[Any], gaps: List[Optional[str]], sample_
     return np.concatenate(out).astype(np.float32, copy=False)
 
 
+def _ensure_cloned_voice_registered(tts: Any, voice_param: str) -> None:
+    """Register the cloned CapCut Chi Mai voice on first use in this process."""
+    global _chi_mai_registered
+    if (voice_param or "").strip().lower() != CLONED_CHI_MAI_PARAM.lower():
+        return
+    if _chi_mai_registered:
+        return
+    try:
+        if CLONED_CHI_MAI_PROFILE_PATH.is_file() and isinstance(getattr(tts, "_preset_voices", None), dict):
+            import numpy as np
+
+            profile = json.loads(CLONED_CHI_MAI_PROFILE_PATH.read_text(encoding="utf-8"))
+            emb = profile.get("speaker_emb")
+            if emb:
+                tts._preset_voices[CLONED_CHI_MAI_PARAM] = {
+                    "description": profile.get("description", ""),
+                    "gender": profile.get("gender", "female"),
+                    "style": profile.get("style", "tu_nhien"),
+                    "speaker_emb": np.asarray(emb, dtype=np.float32),
+                    "codes": None,
+                }
+                _chi_mai_registered = True
+                logger.info("✅ Đã nạp hồ sơ giọng clone '%s' từ %s", CLONED_CHI_MAI_PARAM, CLONED_CHI_MAI_PROFILE_PATH)
+                return
+
+        if not CLONED_CHI_MAI_REF_PATH.is_file() or not hasattr(tts, "add_voice"):
+            raise RuntimeError("Chi Mai requires a locally installed voice profile or reference")
+        tts.add_voice(CLONED_CHI_MAI_PARAM, str(CLONED_CHI_MAI_REF_PATH), denoise=True, use_ref_codes=False)
+        if hasattr(tts, "save_voices"):
+            tts.save_voices()
+        _chi_mai_registered = True
+        logger.info("✅ Đã nạp hồ sơ giọng clone '%s' từ %s", CLONED_CHI_MAI_PARAM, CLONED_CHI_MAI_REF_PATH)
+    except Exception as reg_err:
+        raise RuntimeError("Cannot register the local Chi Mai voice") from reg_err
+
+
+def should_use_vieneu_for_capcut_mai(voice_param: str) -> bool:
+    """Return True when CapCut Mai (BV562_streaming) should run locally via VieNeu."""
+    vp = (voice_param or "").strip()
+    if vp not in (CAPCUT_BACKUP_VOICE, f"capcut-{CAPCUT_BACKUP_VOICE}"):
+        return False
+    if not env_flag("V1_CAPCUT_MAI_USE_VIENEU", True):
+        return False
+    if not is_vieneu_package_available():
+        return False
+    return CLONED_CHI_MAI_PROFILE_PATH.is_file() or CLONED_CHI_MAI_REF_PATH.is_file()
+
+
+def uses_vieneu(source: str, voice: str) -> bool:
+    return source in ("vieneu", "vie-tts") or (
+        source == "capcut" and should_use_vieneu_for_capcut_mai(voice)
+    )
+
+
+def voice_synthesis_signature(source: str, voice: str) -> list:
+    """Use the same provider decision for final clips, previews and prefetch."""
+    if not uses_vieneu(source, voice):
+        return [source, voice]
+    meta = get_vieneu_voice_metadata(voice)
+    param = CLONED_CHI_MAI_PARAM if source == "capcut" else (meta or {}).get("param", voice)
+    signature = ["v3turbo", param, source != "capcut", vieneu_prosody_signature()]
+    if param == CLONED_CHI_MAI_PARAM:
+        signature.append(CHI_MAI_CLARITY_FILTER if env_flag("V1_CHI_MAI_CLARITY_EQ", True) else None)
+        for path in (CLONED_CHI_MAI_PROFILE_PATH, CLONED_CHI_MAI_REF_PATH):
+            try:
+                signature.append(hashlib.sha256(path.read_bytes()).hexdigest())
+                break
+            except OSError:
+                signature.append(None)
+    return signature
+
+
 def generate_tts_vieneu_sync(
     text: str,
     output_path: Union[str, Path],
@@ -417,6 +513,8 @@ def generate_tts_vieneu_sync(
     denoise: bool = True,
     temperature: float = 0.8,
     repetition_penalty: float = 1.2,
+    allow_capcut_fallback: bool = True,
+    on_fallback: Optional[Callable[[], None]] = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -433,14 +531,27 @@ def generate_tts_vieneu_sync(
     # Kiểm tra metadata và ánh xạ tên giọng
     meta = get_vieneu_voice_metadata(voice)
     target_voice_param = meta["param"] if meta else (voice or "Hải Đăng")
+    is_chi_mai = target_voice_param.strip().lower() == CLONED_CHI_MAI_PARAM.lower()
+
+    infer_kwargs = dict(kwargs)
+    if is_chi_mai:
+        # Use cleaner, steadier Y4 Clean A sampling defaults for cloned Chi Mai
+        if temperature == 0.8:
+            temperature = 0.50
+        if repetition_penalty == 1.2:
+            repetition_penalty = 1.04
+        infer_kwargs.setdefault("top_k", 16)
+        infer_kwargs.setdefault("top_p", 0.90)
+        infer_kwargs.setdefault("use_ref_codes", False)
 
     # Nếu có gói vieneu khả dụng -> Dùng trực tiếp engine 48k
     if is_vieneu_package_available():
         try:
             tts = get_vieneu_tts_instance()
-            from config.env import env_flag
+            import numpy as np
 
             with _vieneu_lock:
+                _ensure_cloned_voice_registered(tts, target_voice_param)
                 clauses = split_punctuation_clauses(clean_text) if env_flag("V1_VIENEU_PUNCT_PAUSES", True) else []
                 if len(clauses) > 1:
                     wavs = tts.infer_batch(
@@ -450,7 +561,7 @@ def generate_tts_vieneu_sync(
                         denoise=denoise,
                         temperature=temperature,
                         repetition_penalty=repetition_penalty,
-                        **kwargs,
+                        **infer_kwargs,
                     )
                     audio = join_clauses_with_pauses(wavs, [g for _, g in clauses[:-1]], tts.sample_rate)
                 else:
@@ -461,20 +572,43 @@ def generate_tts_vieneu_sync(
                         denoise=denoise,
                         temperature=temperature,
                         repetition_penalty=repetition_penalty,
-                        **kwargs,
+                        **infer_kwargs,
                     )
 
+            arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+            if arr.size == 0 or not np.isfinite(arr).all() or float(np.max(np.abs(arr))) <= 1e-5:
+                raise RuntimeError(f"VieNeu produced invalid or silent waveform for {target_voice_param!r}")
+
             out_str = str(out_file)
+            flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+            apply_clarity = is_chi_mai and env_flag("V1_CHI_MAI_CLARITY_EQ", True)
             if out_str.lower().endswith(".mp3"):
+                temp_wav = out_file.with_name(f"{out_file.stem}_vieneu_raw.wav")
+                try:
+                    tts.save(audio, str(temp_wav))
+                    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(temp_wav)]
+                    if apply_clarity:
+                        cmd.extend(["-af", CHI_MAI_CLARITY_FILTER])
+                    cmd.extend(["-c:a", "libmp3lame", "-b:a", "192k", out_str])
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags, check=True)
+                finally:
+                    if temp_wav.exists():
+                        try:
+                            temp_wav.unlink()
+                        except OSError:
+                            pass
+            elif apply_clarity:
                 temp_wav = out_file.with_name(f"{out_file.stem}_vieneu_raw.wav")
                 try:
                     tts.save(audio, str(temp_wav))
                     cmd = [
                         "ffmpeg", "-y", "-v", "error", "-i", str(temp_wav),
-                        "-c:a", "libmp3lame", "-b:a", "192k", out_str
+                        "-af", CHI_MAI_CLARITY_FILTER,
+                        "-c:a", "pcm_s16le", out_str,
                     ]
-                    flags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
                     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags, check=True)
+                except Exception:
+                    tts.save(audio, out_str)
                 finally:
                     if temp_wav.exists():
                         try:
@@ -485,14 +619,65 @@ def generate_tts_vieneu_sync(
                 tts.save(audio, out_str)
             return out_str
         except Exception as vieneu_err:
+            if not allow_capcut_fallback:
+                raise
             logger.warning("VieNeu infer gặp lỗi (%s), chuyển sang CapCut TTS fallback: %s", voice, vieneu_err)
+    elif not allow_capcut_fallback:
+        raise RuntimeError("Gói Python vieneu chưa được cài đặt trong môi trường này")
 
     # Chuyển tiếp mượt mà sang CapCut TTS tương ứng
     fallback_voice = (meta.get("fallback_capcut") if meta else None) or "BV562_streaming"
 
+    if on_fallback:
+        on_fallback()
     from .voice_cloning import _run_capcut_tts
     _run_capcut_tts(clean_text, str(out_file), voice=fallback_voice)
     return str(out_file)
+
+
+def run_capcut_or_cloned_mai_sync(
+    text: str,
+    output_path: Union[str, Path],
+    voice_param: str = CAPCUT_BACKUP_VOICE,
+    capcut_fallback: Optional[Callable[[], Any]] = None,
+    *,
+    on_fallback: Optional[Callable[[], None]] = None,
+) -> bool:
+    """
+    Route CapCut Mai (BV562_streaming) through local VieNeu 'Chi Mai' when enabled,
+    falling back seamlessly to CapCut API on failure or for other CapCut voices.
+    """
+    out_file = Path(output_path)
+    if should_use_vieneu_for_capcut_mai(voice_param):
+        try:
+            generate_tts_vieneu_sync(
+                text,
+                out_file,
+                voice=CLONED_CHI_MAI_PARAM,
+                denoise=False,
+                allow_capcut_fallback=False,
+            )
+            if out_file.is_file() and out_file.stat().st_size > 128:
+                return True
+            raise RuntimeError("VieNeu Chi Mai produced empty audio")
+        except Exception as exc:
+            if on_fallback:
+                on_fallback()
+            logger.warning(
+                "VieNeu Chi Mai local failed for %r (%s); falling back to CapCut API",
+                voice_param,
+                exc,
+            )
+            try:
+                if out_file.exists():
+                    out_file.unlink()
+            except OSError:
+                pass
+
+    if capcut_fallback is not None:
+        return bool(capcut_fallback())
+    from .voice_cloning import _run_capcut_tts
+    return bool(_run_capcut_tts(text, str(out_file), voice=voice_param))
 
 
 async def generate_tts_vieneu(

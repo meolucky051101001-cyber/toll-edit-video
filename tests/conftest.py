@@ -112,9 +112,6 @@ QUARANTINE_STALE = {
     "tests/test_v1_stability.py::VoiceStabilityTests::test_successful_cue_reused_but_changed_text_invalidates": "stability kỳ vọng cũ",
     "tests/test_v1_translation_final.py::TranslationFinalTests::test_old_video_cannot_record_model": "translation final kỳ vọng cũ",
     "tests/test_v1_video_router.py::VideoRouterTests::test_immutable_snapshot_in_frozen_config": "flaky: immutable snapshot",
-    "tests/test_v1_voice_ocr_optimization.py::OptimizationTests::test_cache_failure_does_not_fail_audio": "cache voice/ocr đã đổi",
-    "tests/test_v1_voice_ocr_optimization.py::OptimizationTests::test_invalid_duration_is_never_cached": "cache voice/ocr đã đổi",
-    "tests/test_v1_voice_ocr_optimization.py::OptimizationTests::test_shared_cache_and_corruption": "cache voice/ocr đã đổi",
     "tests/test_v1_wireup_integration.py::V1WireupIntegrationTests::test_orchestrator_planning_and_gpu_guard": "wireup đã đổi",
     "tests/test_v2_refactor_contracts.py::BackgroundContracts::test_runtime_times_and_enhancement_failure_fallback": "v2 contracts kỳ vọng cũ",
 }

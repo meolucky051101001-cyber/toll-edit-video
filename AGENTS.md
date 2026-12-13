@@ -23,6 +23,11 @@
 - `V1_SPEECH_MAX_FOLLOW_DELAY_S` (mặc định 0.5, `0` = tắt): khi một câu TTS không vừa khung đọc, cho câu kế tiếp lùi tối đa chừng này giây (nén ≤ 1.5x) thay vì fail job.
 - `V1_FROZEN_CONFIG_RETENTION_DAYS` (mặc định 14, `0` = giữ hết): mỗi lần đóng băng cấu hình job sẽ xóa snapshot cũ hơn số ngày này khỏi `D:\workspace\control\job_frozen_configs.json`.
 
+## Xuất hình & OCR (2026-11-30)
+- Render giới hạn đầu ra: cạnh ngắn tối đa 1080 px (`V1_MAX_OUTPUT_SHORT_SIDE`, `0` = giữ gốc) và tối đa 60 fps (`V1_MAX_OUTPUT_FPS`; 90/150 fps → 30). Video 4K/120fps xuất 1080x1920/60fps; nguồn ≤1080p và ≤60 fps giữ nguyên.
+- OCR: lượt lấy mẫu đầu giải mã tuần tự thay vì seek từng mẫu (`V1_OCR_SEQUENTIAL_MAX_SKIP_S`, mặc định 12s, `0` = luôn seek; khung hình trùng khớp với seek); độ mịn dò biên chữ theo thời gian (`V1_OCR_SOURCE_MIN_GAP_S` 0.0667s ≈ 2 khung ở 30fps, 4 ở 60fps, 8 ở 120fps).
+- Chống nhiễu chữ bao bì & nhảy phụ đề 2 band: `speech_similarity` trong `ocr_utils.py` chỉ khớp lời thoại trong cửa sổ `±2s` quanh `sample_time` và lọc nhãn ngắn lệch tâm song song với phụ đề chính; `_ass_segment_events` trong `ass_utils.py` giữ phụ đề Việt cố định trên band chính khi có track phụ song song thay vì nhảy qua lại.
+
 ## Giọng đọc (VieNeu / CapCut)
 - Auto Voice (`D:\workspace\control\v1_auto_voice.json`): Nam = `vieneu-haidang`, Nữ = `vieneu-trucly`; giọng thủ công mặc định (`voice_selection.json`) = `vieneu-trucly`. Mọi giọng VieNeu lỗi thì dự phòng CapCut Mai (`CAPCUT_BACKUP_VOICE` trong `ai/vieneu_tts_service.py`). Job đã đóng băng giữ giọng cũ (manifest + `job_frozen_configs.json` + `telegram_queue.json`); muốn chạy lại với giọng mới phải đặt lại 3 chỗ đó và xóa `voice_lock.json` của job.
 - Runtime VieNeu nằm trong `backend\venv` (`vieneu==3.8.5`, `sea-g2p`, `kaldi-native-fbank`, `gradio` để `pip check` sạch). `v1_voice_worker.py` phải `import torch` trước ctranslate2, nếu không worker chết `cudnnGetLibConfig error 127` (exit 3221226505).

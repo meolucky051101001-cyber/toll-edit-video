@@ -69,7 +69,9 @@ def test_source_export_without_git_remains_supported(tmp_path):
     assert pkg.iter_release_files(tmp_path) == files
 
 
-@pytest.mark.parametrize('missing', ['backend/ai/v1_caption_evidence.py', 'backend/visual_caption_timing.py'])
+@pytest.mark.parametrize('missing', ['backend/ai/v1_caption_evidence.py', 'backend/visual_caption_timing.py',
+                                     'backend/studio_project_store.py', 'backend/static/js/studio_workspace.js',
+                                     'tests/test_studio_stability.py'])
 def test_missing_required_caption_module_blocks_zip_and_manifest(tmp_path, missing):
     for relative in pkg.REQUIRED_RELEASE_FILES:
         if relative == missing:
@@ -83,6 +85,25 @@ def test_missing_required_caption_module_blocks_zip_and_manifest(tmp_path, missi
         manifest.generate_manifest(tmp_path, dry_run=True)
     assert not (tmp_path / "release.zip").exists()
     assert not (tmp_path / "RELEASE_MANIFEST.sha256").exists()
+
+
+def test_private_voice_assets_never_enter_a_release():
+    for filename in ("chi_mai_profile.json", "ref_chi_mai.wav"):
+        assert not pkg.should_include("backend/assets/" + filename)
+        assert not pkg.should_include("backend/assets/" + filename.upper())
+
+
+def test_lock_uses_the_packaged_wheel_and_rejects_changed_bytes(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wheel = Path(pkg.CLOUD_CAPCUT_WHEEL)
+    requirements = (root / "requirements.lock.txt").read_text(encoding="utf-8").splitlines()
+    assert "./" + wheel.as_posix() in requirements
+    assert not any("file:///" in line for line in requirements)
+    assert pkg.check_secrets_hygiene(root, [wheel]) == []
+    (tmp_path / wheel).parent.mkdir(parents=True)
+    (tmp_path / wheel).write_bytes(b"unexpected wheel")
+    with pytest.raises(RuntimeError, match="wheel digest"):
+        pkg.check_secrets_hygiene(tmp_path, [wheel])
 
 
 def test_cloud_release_requires_the_pinned_wheel_and_standalone_runner():

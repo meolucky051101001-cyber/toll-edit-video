@@ -14,10 +14,13 @@ from unittest import mock
 import numpy as np
 
 from backend.ai import v1_auto_voice, vieneu_tts_service, voice_cloning
+from backend.ai.v1_voice_cache import voice_cache_key
+from backend.ai.v1_voice_prefetch import raw_voice_path
 import voice_selection
 
 BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 ENGINE_VIENEU_VOICES = (
+    "Chi Mai",
     "Adam bựa", "Trúc Ly", "Thiện Minh", "Mai Anh", "Hải Đăng", "Thùy Dung",
     "Thiền Tâm Đức", "Ngọc Huyền", "Quang Sơn", "Ngọc Trân", "Minh Đức", "Phạm Tuyên",
     "Thái Sơn", "Xuân Vĩnh", "Thanh Bình", "Ngọc Linh", "Đoan Trang", "Thục Đoan",
@@ -290,7 +293,7 @@ class VieNeuPunctuationPauseTests(unittest.TestCase):
     def _fake_engine(self, batch_error=None):
         saved = []
         engine = SimpleNamespace(sample_rate=48000)
-        engine.infer = mock.Mock(return_value=np.zeros(4800, np.float32))
+        engine.infer = mock.Mock(return_value=np.full(4800, 0.1, np.float32))
         if batch_error:
             engine.infer_batch = mock.Mock(side_effect=batch_error)
         else:
@@ -299,9 +302,19 @@ class VieNeuPunctuationPauseTests(unittest.TestCase):
         engine.saved = saved
         return engine
 
-    def _run_generate(self, engine, text, env=None):
-        with tempfile.TemporaryDirectory() as tmp,                 mock.patch.dict(os.environ, env or {}),                 mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True),                 mock.patch.object(vieneu_tts_service, "get_vieneu_tts_instance", return_value=engine):
-            return vieneu_tts_service.generate_tts_vieneu_sync(text, Path(tmp) / "out.wav", voice="vieneu-trucly")
+    def _run_generate(self, engine, text, env=None, *, allow_fallback=False):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, env or {}), \
+                mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True), \
+                mock.patch.object(vieneu_tts_service, "get_vieneu_tts_instance", return_value=engine):
+            return vieneu_tts_service.generate_tts_vieneu_sync(
+                text, Path(tmp) / "out.wav", voice="vieneu-trucly", allow_capcut_fallback=allow_fallback)
+
+    def test_silent_local_voice_is_not_accepted_as_a_success(self):
+        engine = self._fake_engine()
+        engine.infer.return_value = np.zeros(4800, np.float32)
+        with self.assertRaisesRegex(RuntimeError, "silent waveform"):
+            self._run_generate(engine, "Xin chào")
+        self.assertFalse(engine.saved)
 
     def test_generate_uses_infer_batch_for_punctuated_text(self):
         engine = self._fake_engine()
@@ -328,7 +341,7 @@ class VieNeuPunctuationPauseTests(unittest.TestCase):
     def test_generate_falls_back_to_capcut_when_infer_batch_fails(self):
         engine = self._fake_engine(batch_error=RuntimeError("boom"))
         with mock.patch.object(voice_cloning, "_run_capcut_tts") as capcut:
-            self._run_generate(engine, "Cây cán bột, thước cân bằng, dao rọc giấy")
+            self._run_generate(engine, "Cây cán bột, thước cân bằng, dao rọc giấy", allow_fallback=True)
         capcut.assert_called_once()
         self.assertEqual(capcut.call_args.kwargs["voice"], "BV562_streaming")
 
@@ -343,6 +356,135 @@ class VieNeuPunctuationPauseTests(unittest.TestCase):
 
         self.assertNotEqual(key("vieneu", "0.30"), key("vieneu", "0.20"))
         self.assertEqual(key("capcut", "0.30"), key("capcut", "0.20"))
+
+
+class CapCutMaiToVieNeuRoutingTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.profile = Path(folder.name) / "profile.json"
+        self.profile.write_text(json.dumps({"speaker_emb": [0.1, 0.2]}), encoding="utf-8")
+        for field, path in (("CLONED_CHI_MAI_PROFILE_PATH", self.profile),
+                            ("CLONED_CHI_MAI_REF_PATH", Path(folder.name) / "absent.wav")):
+            patcher = mock.patch.object(vieneu_tts_service, field, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_cache_separates_local_routing_eq_pauses_and_profile(self):
+        cue = SimpleNamespace(content="GPU 4K, CPU", start=timedelta(0), end=timedelta(seconds=3))
+        def keys():
+            return (
+                voice_cache_key(cue, "capcut", "BV562_streaming"),
+                raw_voice_path(self.profile.parent, cue.content, "BV562_streaming"),
+                voice_cache_key(cue, "vieneu", "vieneu-chimai"),
+            )
+
+        with mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True), \
+                mock.patch.dict(os.environ, V1_CAPCUT_MAI_USE_VIENEU="1", V1_CHI_MAI_CLARITY_EQ="1",
+                                V1_VIENEU_PUNCT_PAUSES="1"):
+            local = keys()
+            with mock.patch.dict(os.environ, V1_CAPCUT_MAI_USE_VIENEU="0"):
+                online = keys()
+                self.assertNotEqual(local[0], online[0])
+                self.assertNotEqual(local[1], online[1])
+                self.assertEqual(local[2], online[2])
+            for flag in ("V1_VIENEU_PUNCT_PAUSES", "V1_CHI_MAI_CLARITY_EQ"):
+                with mock.patch.dict(os.environ, {flag: "0"}):
+                    self.assertTrue(all(a != b for a, b in zip(local, keys())))
+            self.profile.write_text(json.dumps({"speaker_emb": [0.3, 0.4]}), encoding="utf-8")
+            self.assertTrue(all(a != b for a, b in zip(local, keys())))
+            self.profile.unlink()
+            self.assertEqual(keys()[:2], online[:2])
+
+    def test_bv562_routes_to_local_vieneu_chi_mai_when_available(self):
+        called = []
+
+        def fake_vieneu(text, out_path, voice="Chi Mai", **_kw):
+            called.append((text, voice))
+            Path(out_path).write_bytes(b"v" * 256)
+            return str(out_path)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"V1_CAPCUT_MAI_USE_VIENEU": "1"}), \
+             mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True), \
+             mock.patch.object(vieneu_tts_service, "generate_tts_vieneu_sync", side_effect=fake_vieneu), \
+             mock.patch.object(voice_cloning, "_run_capcut_tts") as capcut:
+            out = Path(tmp) / "mai.mp3"
+            ok = vieneu_tts_service.run_capcut_or_cloned_mai_sync("Xin chào", out, "BV562_streaming")
+
+        self.assertTrue(ok)
+        self.assertEqual(called, [("Xin chào", "Chi Mai")])
+        capcut.assert_not_called()
+
+    def test_bv562_falls_back_to_capcut_when_vieneu_fails_or_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"V1_CAPCUT_MAI_USE_VIENEU": "1"}), \
+             mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True), \
+             mock.patch.object(vieneu_tts_service, "generate_tts_vieneu_sync", side_effect=RuntimeError("gpu oom")), \
+             mock.patch.object(voice_cloning, "_run_capcut_tts", return_value=True) as capcut:
+            out = Path(tmp) / "mai.mp3"
+            ok = vieneu_tts_service.run_capcut_or_cloned_mai_sync("Xin chào", out, "BV562_streaming")
+
+        self.assertTrue(ok)
+        capcut.assert_called_once_with("Xin chào", str(out), voice="BV562_streaming")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"V1_CAPCUT_MAI_USE_VIENEU": "0"}), \
+             mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True), \
+             mock.patch.object(vieneu_tts_service, "generate_tts_vieneu_sync") as vn, \
+             mock.patch.object(voice_cloning, "_run_capcut_tts", return_value=True) as capcut:
+            out = Path(tmp) / "mai2.mp3"
+            ok = vieneu_tts_service.run_capcut_or_cloned_mai_sync("Xin chào", out, "BV562_streaming")
+
+        self.assertTrue(ok)
+        vn.assert_not_called()
+        capcut.assert_called_once()
+
+    def test_chi_mai_uses_clean_x3_defaults_and_registers_profile(self):
+        engine = SimpleNamespace(sample_rate=48000, _preset_voices={})
+        engine.infer = mock.Mock(return_value=np.full(4800, 0.2, np.float32))
+        engine.infer_batch = mock.Mock(return_value=[np.full(4800, 0.2, np.float32)])
+
+        def fake_save(audio, path):
+            import soundfile as sf
+            sf.write(str(path), np.asarray(audio, dtype=np.float32), 48000)
+
+        engine.save = fake_save
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(vieneu_tts_service, "_chi_mai_registered", False), \
+             mock.patch.object(vieneu_tts_service, "is_vieneu_package_available", return_value=True), \
+             mock.patch.object(vieneu_tts_service, "get_vieneu_tts_instance", return_value=engine):
+            out = Path(tmp) / "chimai.wav"
+            vieneu_tts_service.generate_tts_vieneu_sync("Xin chào mọi người", out, voice="vieneu-chimai")
+            self.assertTrue(out.is_file() and out.stat().st_size > 1024)
+
+        self.assertIn("Chi Mai", engine._preset_voices)
+        self.assertIsNone(engine._preset_voices["Chi Mai"]["codes"])
+        _, kwargs = engine.infer.call_args
+        self.assertFalse(kwargs["use_ref_codes"])
+        self.assertEqual(kwargs["temperature"], 0.50)
+        self.assertEqual(kwargs["repetition_penalty"], 1.04)
+        self.assertEqual(kwargs["top_k"], 16)
+
+    def test_api_set_voice_auto_syncs_manual_selection(self):
+        import asyncio
+        import main
+
+        saved = []
+        with mock.patch.object(main, "set_auto_voice_config", return_value=True), \
+             mock.patch.object(main, "get_auto_voice_config", return_value={
+                 "enabled": False,
+                 "dual_voice": False,
+                 "female_voice_id": "vieneu-chimai",
+                 "male_voice_id": "vieneu-haidang",
+             }), \
+             mock.patch.object(main.voice_selection, "save", side_effect=saved.append):
+            res = asyncio.run(main.api_set_voice_auto({"mode": "manual", "female_voice_id": "vieneu-chimai"}))
+
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["effective_mode"], "manual")
+        self.assertEqual(saved, ["vieneu-chimai"])
 
 
 if __name__ == "__main__":

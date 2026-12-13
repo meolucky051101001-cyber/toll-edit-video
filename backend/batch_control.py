@@ -7,6 +7,10 @@ import time
 stop_check = contextvars.ContextVar("batch_stop_check", default=None)
 
 
+class BatchStopRequested(RuntimeError):
+    """Raised at safe checkpoints when the user asks the batch to stop."""
+
+
 def _video_context_id():
     try:
         try:

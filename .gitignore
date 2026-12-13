@@ -46,6 +46,9 @@ master_plan.txt
 workspace/.dashboard_control_token
 voice_cache/
 backend/voice_cache/
+backend/assets/chi_mai_profile.json
+backend/assets/ref_chi_mai.wav
+telebot_downloader.log.*
 *.tmp
 backups/
 scratch/

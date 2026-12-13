@@ -2707,6 +2707,18 @@ async def api_set_voice_auto(payload: dict = Body(...)):
         logger.error("Không thể lưu cấu hình auto voice vào thư mục control")
         raise HTTPException(status_code=500, detail="Lỗi hệ thống: Không thể lưu file cấu hình Auto Voice.")
 
+    # When in manual ("Cố định 1 giọng") mode, keep voice_selection.json synced with the chosen Dashboard voice
+    if not target_enabled and (
+        "mode" in payload
+        or "enabled" in payload
+        or "female_voice_id" in payload
+        or "female_voice" in payload
+    ):
+        try:
+            voice_selection.save(target_female_id)
+        except Exception as sync_err:
+            logger.warning("Không thể đồng bộ voice_selection.json cho chế độ thủ công (%s): %s", target_female_id, sync_err)
+
     cfg = get_auto_voice_config(WORKSPACE)
     manual_info = get_manual_voice_info(WORKSPACE)
     catalog = voice_selection.catalog()

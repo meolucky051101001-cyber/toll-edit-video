@@ -4,6 +4,7 @@ import datetime
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,6 +17,14 @@ from backend import ocr_utils as ocr
 
 
 class OptimizationTests(unittest.TestCase):
+    @staticmethod
+    def _speech(path, sample=1000):
+        with wave.open(str(path), "wb") as audio:
+            audio.setnchannels(1)
+            audio.setsampwidth(2)
+            audio.setframerate(8000)
+            audio.writeframes(sample.to_bytes(2, "little") * 12000)
+
     def test_rolling_refills_before_slow_cue_finishes(self):
         async def scenario():
             third = asyncio.Event()
@@ -61,29 +70,35 @@ class OptimizationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             source, target = root/'source.mp3', root/'target.mp3'
-            source.write_bytes(b'a'*256)
+            self._speech(source)
             with patch.object(cache, 'GLOBAL_CACHE_DIR', root/'cache'):
-                cache.write_voice_cache(source, 'key', 1.5)
-                self.assertEqual(cache.read_voice_cache(target, 'key'), 1.5)
+                cache.write_voice_cache(source, 'key', 1.5, speed_ratio=1.15)
+                meta = {}
+                self.assertEqual(cache.read_voice_cache(target, 'key', metadata=meta), 1.5)
+                self.assertEqual(meta["speed_ratio"], 1.15)
                 self.assertEqual(target.read_bytes(), source.read_bytes())
-                target.write_bytes(b'b'*256)
-                (root/'cache'/'key.mp3').write_bytes(b'b'*256)
+                self.assertIsNone(cache.read_voice_cache(target, 'key', max_duration=1.0))
+                self._speech(target, 2000)
+                self._speech(root/'cache'/'key.mp3', 2000)
                 self.assertIsNone(cache.read_voice_cache(target, 'key'))
 
     def test_cache_failure_does_not_fail_audio(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'audio.mp3'
-            path.write_bytes(b'a'*256)
-            with patch.object(cache, '_atomic_meta', side_effect=OSError('read-only')):
+            self._speech(path)
+            original = path.read_bytes()
+            with patch.object(cache, 'atomic_write_json', side_effect=OSError('read-only')) as write:
                 cache.write_voice_cache(path, 'key', 1.5)
-            self.assertEqual(path.stat().st_size, 256)
+                write.assert_called_once()
+            self.assertEqual(path.read_bytes(), original)
 
     def test_invalid_duration_is_never_cached(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)/'audio.mp3'
-            path.write_bytes(b'a'*256)
-            with patch.object(cache, '_atomic_meta') as write:
+            self._speech(path)
+            with patch.object(cache, 'atomic_write_json') as write:
                 cache.write_voice_cache(path, 'key', float('nan'))
+                cache.write_voice_cache(path, 'key', .1)
                 write.assert_not_called()
 
 

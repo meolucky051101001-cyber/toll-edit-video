@@ -10,6 +10,11 @@ import numpy as np
 from fastapi import HTTPException
 from pipeline_v2.atomic_io import atomic_copy_file
 
+try:
+    from studio_media_import import align_subtitle_texts
+except ImportError:  # pragma: no cover - package import fallback
+    from .studio_media_import import align_subtitle_texts
+
 logger = logging.getLogger("workflow_api")
 
 
@@ -548,13 +553,17 @@ def glob_escape(s: str) -> str:
 
 def _compose_bilingual_srt(orig_subs: List[Dict[str, Any]], trans_subs: List[Dict[str, Any]]) -> str:
     lines: List[str] = []
-    for idx in range(max(len(trans_subs), len(orig_subs))):
-        ts = trans_subs[idx] if idx < len(trans_subs) else None
-        os_sub = orig_subs[idx] if idx < len(orig_subs) else None
+    # Translation timings are authoritative. Match source cues by overlap so
+    # split/merged ASR and translation segments retain the correct text.
+    aligned_orig = align_subtitle_texts(trans_subs, orig_subs) if trans_subs else []
+    total = len(trans_subs) if trans_subs else len(orig_subs)
+    for idx in range(total):
+        ts = trans_subs[idx] if trans_subs else None
+        os_sub = orig_subs[idx] if not trans_subs else None
         s_str = ts["start_str"] if ts else os_sub["start_str"]
         e_str = ts["end_str"] if ts else os_sub["end_str"]
-        viet_txt = ts["text"] if ts else ""
-        orig_txt = os_sub["text"] if os_sub else ""
+        viet_txt = ts.get("text", "") if ts else ""
+        orig_txt = aligned_orig[idx] if ts else os_sub.get("text", "")
         lines.append(str(idx + 1))
         lines.append(f"{s_str} --> {e_str}")
         if viet_txt:

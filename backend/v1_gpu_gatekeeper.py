@@ -134,7 +134,7 @@ def _available_ram_below_keep_warm_floor() -> Optional[float]:
     return available_mb if available_mb < floor_mb else None
 
 
-def _evict_warm_sessions(current_stage_name: str) -> bool:
+def _evict_warm_sessions(current_stage_name: str, *, ram_pressure=False) -> bool:
     """Release warm idle worker sessions if VRAM guard needs headroom.
 
     Returns True only if at least one active warm subprocess was closed.
@@ -146,9 +146,10 @@ def _evict_warm_sessions(current_stage_name: str) -> bool:
                 from .ai import v1_ocr_session as _ocr_sess_mod
             except ImportError:
                 from ai import v1_ocr_session as _ocr_sess_mod
-            if getattr(_ocr_sess_mod, "_process", None) is not None:
-                _ocr_sess_mod.close_session()
+            if _ocr_sess_mod.close_if_idle(0):
                 evicted = True
+                if ram_pressure and _available_ram_below_keep_warm_floor() is None:
+                    return True
         except Exception:
             pass
     if current_stage_name not in ("vocal_separation", "studio_vocal_sep"):
@@ -157,9 +158,10 @@ def _evict_warm_sessions(current_stage_name: str) -> bool:
                 from .ai import v1_separator_session as _sep_sess_mod
             except ImportError:
                 from ai import v1_separator_session as _sep_sess_mod
-            if getattr(_sep_sess_mod, "_process", None) is not None:
-                _sep_sess_mod.close_session()
+            if _sep_sess_mod.close_if_idle(0):
                 evicted = True
+                if ram_pressure and _available_ram_below_keep_warm_floor() is None:
+                    return True
         except Exception:
             pass
     if current_stage_name != "speech_asr":
@@ -168,8 +170,7 @@ def _evict_warm_sessions(current_stage_name: str) -> bool:
                 from .ai import v1_asr_session as _asr_sess_mod
             except ImportError:
                 from ai import v1_asr_session as _asr_sess_mod
-            if getattr(_asr_sess_mod, "_process", None) is not None:
-                _asr_sess_mod.close_session()
+            if _asr_sess_mod.close_if_idle(0):
                 evicted = True
         except Exception:
             pass
@@ -244,7 +245,7 @@ def gpu_gatekeeper(
             # 2. Đã chiếm khóa file, kiểm tra an toàn VRAM
             if acquired:
                 low_ram_mb = _available_ram_below_keep_warm_floor()
-                if low_ram_mb is not None and _evict_warm_sessions(stage_name):
+                if low_ram_mb is not None and _evict_warm_sessions(stage_name, ram_pressure=True):
                     logger.info(
                         "[GPU_GATEKEEPER] RAM khả dụng %.0f MB thấp: đã đóng worker giữ ấm của stage khác trước '%s'",
                         low_ram_mb,

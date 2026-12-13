@@ -186,6 +186,28 @@ REQUIRED_RELEASE_FILES = [
     "backend/ai/v1_caption_evidence.py",
     "backend/visual_caption_timing.py",
     "backend/templates/dashboard.html",
+    "backend/templates/workflow.html",
+    "backend/workflow_api.py",
+    "backend/workflow_helpers.py",
+    "backend/studio_project_store.py",
+    "backend/studio_media_import.py",
+    "backend/studio_timeline_metadata.py",
+    "backend/studio_title_frames.py",
+    "backend/static/js/studio_core_actions.js",
+    "backend/static/js/studio_title_frames.js",
+    "backend/static/js/studio_workspace.js",
+    "backend/static/js/timeline.js",
+    "backend/static/js/timeline_time_core.js",
+    "scripts/studio_acceptance.py",
+    "scripts/studio_backend_acceptance.py",
+    "tests/test_studio_export_lifecycle.py",
+    "tests/test_studio_render_lifecycle.py",
+    "tests/test_studio_project_store.py",
+    "tests/test_studio_media_import.py",
+    "tests/test_studio_timeline_metadata.py",
+    "tests/test_studio_thumbnail_source.py",
+    "tests/test_studio_stability.py",
+    "tests/test_studio_title_frames.py",
     "scripts/verify_runtime_health.py",
     "scripts/cutover_py312.bat",
     "scripts/rollback_py310.bat",
@@ -194,6 +216,7 @@ REQUIRED_RELEASE_FILES = [
     "tools/render_node/package-lock.json",
     "requirements.txt",
     "requirements.lock",
+    "requirements.lock.txt",
     "tests/test_v1_phase9_1_final_gate.py",
     "README.md",
     "README_FIRST.md",
@@ -209,6 +232,9 @@ def should_include(rel_path: str | Path) -> bool:
         return False
     parts = normalized.split("/")
     lower_parts = [part.lower() for part in parts]
+    # Voice profiles are installed locally, never distributed with source releases.
+    if lower_parts[-1] in {"chi_mai_profile.json", "ref_chi_mai.wav"}:
+        return False
 
     if ".." in parts or str(rel_path).startswith(("/", "\\")) or ":" in normalized:
         return False
@@ -219,7 +245,7 @@ def should_include(rel_path: str | Path) -> bool:
             return False
 
     filename_lower = lower_parts[-1]
-    if any(
+    if normalized != "tests/js/dashboard_control_token.test.js" and any(
         word in filename_lower
         for word in ("token", "credential", "cookie", "service_account", "oauth_client", "secret")
     ):
@@ -383,6 +409,9 @@ def check_secrets_hygiene(root: Path, files: Iterable[Path]) -> list[tuple[Path,
             raw = (root / rel).read_bytes()
         except OSError as error:
             raise RuntimeError(f"Cannot inspect release file: {rel}") from error
+        if rel.as_posix() == CLOUD_CAPCUT_WHEEL:
+            if hashlib.sha256(raw).hexdigest() != "a7b42630773a6aa44a2a076283ef315f43bd25ac1bbb193618d949163e3e2024":
+                raise RuntimeError(f"Unexpected CapCut wheel digest: {rel}")
         if any(secret in raw for secret in configured):
             violations.append((rel, "Configured credential copy"))
             continue

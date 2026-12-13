@@ -615,7 +615,7 @@ Yêu cầu TỐI QUAN TRỌNG:
 1. BẮT BUỘC giữ nguyên số lượng và đúng thứ tự từng câu. Không tự ý gộp câu hay tách câu để đảm bảo khớp thời gian hiển thị (timing).
 {style_rule}
 3. XỬ LÝ TỪ NGỮ VĂN HOA/THƠ CA: Các video Douyin thường dùng câu chữ hoa mỹ. Ví dụ '懒春秋' mang ý nghĩa 'thư thái, nhàn hạ' chứ KHÔNG PHẢI 'lười biếng'. Hãy dịch thoát ý, tự nhiên.
-4. TUYỆT ĐỐI KHÔNG lạm dụng từ tiếng Anh. Ưu tiên tiếng Việt thuần túy.
+4. HỖ TRỢ ĐA NGÔN NGỮ (TIẾNG TRUNG & TIẾNG ANH): Dịch trọn vẹn sang tiếng Việt tự nhiên cả câu tiếng Trung, câu tiếng Anh, lẫn câu pha trộn Trung-Anh (ví dụ 'You want to sleep?', 'Where is your wife?', 'gotcha' đều phải dịch sang tiếng Việt). TUYỆT ĐỐI KHÔNG để nguyên câu tiếng Anh chưa dịch và không lạm dụng từ tiếng Anh. Ưu tiên tiếng Việt thuần túy.
 {lipsync_rule}
 6. CHUYÊN BIỆT THEO CHỦ ĐỀ VIDEO ({norm_domain}):
 {domain_section}
@@ -1469,6 +1469,18 @@ def validate_translation_batch_quality(
 
         if _contains_cjk(raw_tr):
             reasons.append(f"Câu {idx} còn sót chữ Hán (CJK): '{raw_tr}'")
+
+        # Catch multi-word English sentences copied verbatim without translation to Vietnamese
+        if target_lang.lower().startswith("vi") and not _contains_cjk(src):
+            src_words = re.findall(r"[A-Za-z]+", str(src or ""))
+            tr_words = re.findall(r"[A-Za-z]+", raw_tr)
+            has_vi_diacritics = any(ord(ch) > 127 for ch in raw_tr)
+            if (
+                len(src_words) >= 3
+                and not has_vi_diacritics
+                and [w.lower() for w in src_words] == [w.lower() for w in tr_words]
+            ):
+                reasons.append(f"Câu {idx} còn nguyên câu tiếng Anh chưa dịch: '{raw_tr}'")
 
         clean_tr = normalize_subtitle_text(raw_tr).strip()
         if not clean_tr:

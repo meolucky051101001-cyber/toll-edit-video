@@ -132,13 +132,17 @@ def close_session() -> None:
 
 def close_if_idle(max_idle_s: float = 300.0) -> bool:
     """Close persistent separator worker if idle for at least ``max_idle_s``."""
-    with _lock:
+    if not _lock.acquire(blocking=False):
+        return False
+    try:
         if _process is None:
             return False
         if _last_used_at > 0 and (time.monotonic() - _last_used_at) < float(max_idle_s):
             return False
-    close_session()
-    return True
+        close_session()
+        return True
+    finally:
+        _lock.release()
 
 
 def _close_if_idle_after_delay(idle_s: float) -> None:
