@@ -100,6 +100,17 @@ class TestBuildTextAss(unittest.TestCase):
         style_line = [ln for ln in s.splitlines() if ln.startswith("Style: TC0")][0]
         self.assertIn(",Arial,80,", style_line)
 
+    def test_box_width_pct_wraps_long_text(self):
+        c = self._clip(
+            text="Top 10 khu vực bơi lội nguy hiểm nhất thế giới",
+            boxWidthPct=0.50,
+            style={"fontSize": 64, "color": "#FFEB3B", "outlineColor": "#000000",
+                   "outlineWidth": 3, "bgOpacity": 0.75, "bold": True},
+        )
+        s = _build_text_ass_clips([c], 1080, 1920)
+        dlg = [ln for ln in s.splitlines() if ln.startswith("Dialogue:")][0]
+        self.assertIn("\\N", dlg)
+
 
 class TestTimelineToOutput(unittest.TestCase):
     def test_gap_squeeze_mapping(self):

@@ -38,12 +38,14 @@ function createHarness() {
   const context = {
     document: { getElementById: element, createElement: () => ({ style: {} }) },
     lastStatusData: null,
+    currentVoiceAutoEnabled: true,
     fetch: async () => ({ ok: true, json: async () => ({ status: 'ok' }) }),
     showToast: () => {},
     selectV1Mode: async () => {},
     loadVisualCoverSettings: async () => {},
     console,
   };
+  context.window = context;
   vm.runInNewContext(asrControlsSource + '\n' + stepModelsSource, context);
   return { element, context };
 }

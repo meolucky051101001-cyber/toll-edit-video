@@ -98,13 +98,17 @@ def _schedule_idle_close(idle_s: float) -> None:
 
 def close_if_idle(max_idle_s: float = 300.0) -> bool:
     """Close the ASR worker when it has been idle for at least ``max_idle_s``."""
-    with _lock:
+    if not _lock.acquire(blocking=False):
+        return False
+    try:
         if _process is None:
             return False
         if _last_used_at > 0 and time.monotonic() - _last_used_at < float(max_idle_s):
             return False
-    close_session()
-    return True
+        close_session()
+        return True
+    finally:
+        _lock.release()
 
 
 def _below_ram_threshold() -> bool:

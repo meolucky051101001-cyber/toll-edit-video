@@ -93,6 +93,13 @@ def _get_capcut_client():
 # Danh mục giọng đọc CapCut Việt Nam tối ưu cho mạng xã hội
 CAPCUT_VOICES = [
     {
+        "id": "vieneu-chimai",
+        "name": "Vie-TTS · Chị Mai (Clone CapCut 48k)",
+        "desc": "Giọng Chị Mai đã clone chạy offline trên GPU (trong trẻo, nhẹ baby, không độ trễ API)",
+        "gender": "female",
+        "provider": "vieneu"
+    },
+    {
         "id": "BV562_streaming",
         "name": "Mai (Nữ Chuẩn)",
         "desc": "Giọng nữ chuẩn, truyền cảm, tự nhiên và phổ biến nhất trên TikTok / CapCut",
@@ -223,7 +230,37 @@ def generate_single_tts(text: str, output_file: str | Path, voice: str = "BV562_
         audio = AudioSegment.from_file(str(output_path))
         return audio.duration_seconds
 
-    # 2. Sinh bằng CapCut TTS
+    # 2. Nếu là giọng VieNeu (hoặc CapCut Mai BV562_streaming) -> ưu tiên chạy VieNeu offline
+    try:
+        from .vieneu_tts_service import (
+            CLONED_CHI_MAI_PARAM,
+            generate_tts_vieneu_sync,
+            is_vieneu_package_available,
+            should_use_vieneu_for_capcut_mai,
+        )
+        if str(voice or "").startswith("vieneu-") and is_vieneu_package_available():
+            generate_tts_vieneu_sync(
+                text,
+                output_path,
+                voice=voice,
+                allow_capcut_fallback=False,
+            )
+            audio = AudioSegment.from_file(str(output_path))
+            return audio.duration_seconds
+        if should_use_vieneu_for_capcut_mai(voice):
+            generate_tts_vieneu_sync(
+                text,
+                output_path,
+                voice=CLONED_CHI_MAI_PARAM,
+                denoise=False,
+                allow_capcut_fallback=False,
+            )
+            audio = AudioSegment.from_file(str(output_path))
+            return audio.duration_seconds
+    except Exception as vieneu_err:
+        logger.warning(f"VieNeu TTS gặp lỗi: {vieneu_err}, chuyển sang CapCut TTS...")
+
+    # 3. Sinh bằng CapCut TTS
     if CapCutClient is not None:
         try:
             client = _get_capcut_client()

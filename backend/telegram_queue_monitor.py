@@ -1,4 +1,4 @@
-"""Read-only queue snapshots; failures never interrupt Telegram processing."""
+"""Persist Telegram queue admissions before the caller acknowledges them."""
 import asyncio
 import logging
 import multiprocessing
@@ -26,6 +26,10 @@ PERSISTED_JOB_FIELDS = (
     "video_path", "voice", "execution_mode", "force_cloud", "cloud_gpu",
     "cloud_rollout_permit", "idempotency_key", "allow_cloud_fallback", "allow_no_speech",
 )
+
+class QueuePersistenceError(OSError):
+    """The consumer snapshot could not be committed."""
+
 
 class MonitoredQueue(asyncio.Queue):
     def __init__(self):
@@ -94,21 +98,38 @@ class MonitoredQueue(asyncio.Queue):
             return False
 
     def put_nowait(self, item):
-        super().put_nowait(item)
-        self.publish()
+        if getattr(self, "recovery_pending", False):
+            # Startup restores the already durable snapshot as a single batch.
+            super().put_nowait(item)
+            return
+        self.put_many_nowait((item,))
 
     def requeue_nowait(self, failed_job, retry):
         """Publish the retry as pending without also publishing the failed attempt."""
-        super().put_nowait(retry)
+        previous = self.active_job
         if self.active_job is failed_job:
             self.active_job = None
-        self.publish()
+        try:
+            self.put_many_nowait((retry,))
+        except Exception:
+            self.active_job = previous
+            raise
 
     def put_many_nowait(self, items):
         """Publish one snapshot after enqueuing a complete submission."""
-        for item in items:
-            super().put_nowait(item)
-        self.publish()
+        size = self.qsize()
+        try:
+            for item in items:
+                super().put_nowait(item)
+            if not self.publish():
+                raise QueuePersistenceError("Cannot persist Telegram queue")
+        except Exception:
+            # No await between append and rollback: a woken consumer cannot
+            # claim these entries before their snapshot is committed.
+            while self.qsize() > size:
+                self._queue.pop()
+                super().task_done()
+            raise
 
     def remove_pending(self, target):
         from queue_control_service import identity
@@ -151,4 +172,3 @@ class MonitoredQueue(asyncio.Queue):
             except Exception:
                 break
         self.publish()
-

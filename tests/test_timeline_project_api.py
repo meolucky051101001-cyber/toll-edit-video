@@ -31,6 +31,24 @@ class TestTimelineProjectApi(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["exists"], False)
 
+    def test_concurrent_tab_cannot_overwrite_newer_autosave(self):
+        url = "/api/workflow/timeline/project"
+        params = {"stem": "same", "source_version": "raw"}
+        def save(clip, revision):
+            project = {"tracks": [{"type": "video", "clips": [{"id": clip, "start": 0, "end": 2}]}]}
+            return self.client.post(url, json={**params, "project": project, "expected_revision": revision})
+
+        first = save("first", "").json()
+        base = self.client.get(url, params=params).json()["revision"]
+        self.assertEqual(base, first["revision"])
+        second = save("second", base)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(save("stale", base).status_code, 409)
+        self.assertEqual(save("stale", "").status_code, 409)
+        latest = self.client.get(url, params=params).json()
+        self.assertEqual(latest["revision"], second.json()["revision"])
+        self.assertEqual(latest["project"]["tracks"][0]["clips"][0]["id"], "second")
+
     def test_save_and_roundtrip_with_stem_containing_space(self):
         project = {
             "version": 1,

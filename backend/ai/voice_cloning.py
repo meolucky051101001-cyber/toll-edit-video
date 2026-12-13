@@ -12,7 +12,8 @@ except ImportError:
     from v1_stage_metrics import stage
 from pydub import AudioSegment
 from voice_selection import validate_tts_source
-from v1_speech_guard import calculate_reading_windows
+from v1_speech_guard import MAX_EMERGENCY_SPEED, calculate_reading_windows, natural_speed_limit
+from .v1_tech_pronunciation import prepare_voice_text
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +324,7 @@ async def fit_audio_file(audio_input_path: str, target_max_duration: float, outp
     ratio = orig_dur / max(0.001, target_max_duration - 0.015)
     applied_ratio = max(1.0, ratio)
     ceiling = _FIT_EMERGENCY_SPEED if allow_emergency else MAX_NATURAL_SPEED
-    max_speed = min(ceiling, natural_speed_limit(max_speed))
+    max_speed = min(ceiling, natural_speed_limit(max_speed, allow_emergency=allow_emergency))
     if applied_ratio > max_speed:
         if os.path.abspath(audio_input_path) != os.path.abspath(output_path):
             shutil.copy2(audio_input_path, output_path)
@@ -374,20 +375,13 @@ async def generate_single_tts(segment, output_folder, voice_source, voice_param,
     if shared_state.stop_requested:
         raise Exception("Bị hủy bởi lệnh /stop")
         
-    text = segment.content.strip()
+    display_text, text = prepare_voice_text(segment.content, voice_source, voice_param)
     if not text or not re.search(r'\w', text):
         return None
 
-    try:
-        from ai.v1_tech_pronunciation import normalize_text_for_tts
-        text = normalize_text_for_tts(text)
-    except Exception:
-        pass
-    try:
-        from ai.v1_pronoun_policy import apply_voice_address_policy
-        text = apply_voice_address_policy(text, voice_source, voice_param)
-    except Exception as policy_err:
-        logger.debug("Voice address policy skipped: %s", policy_err)
+    def mark_fallback():
+        nonlocal fallback
+        fallback = True
 
     audio_filename = f"{segment.index}.mp3"
     audio_path = os.path.join(output_folder, audio_filename)
@@ -396,6 +390,7 @@ async def generate_single_tts(segment, output_folder, voice_source, voice_param,
     
     last_error = None
     for attempt in range(2):
+        fallback = False
         try:
             if voice_source == "fpt":
                 try:
@@ -413,10 +408,18 @@ async def generate_single_tts(segment, output_folder, voice_source, voice_param,
                 try:
                     os.replace(prepared, temp_raw)
                 except FileNotFoundError:
-                    await asyncio.to_thread(_run_capcut_tts, text, temp_raw, voice_param)
+                    from .vieneu_tts_service import run_capcut_or_cloned_mai_sync
+                    await asyncio.to_thread(
+                        run_capcut_or_cloned_mai_sync,
+                        text,
+                        temp_raw,
+                        voice_param,
+                        lambda: _run_capcut_tts(text, temp_raw, voice_param),
+                        on_fallback=mark_fallback,
+                    )
             elif voice_source in ("vieneu", "vie-tts"):
                 from .vieneu_tts_service import generate_tts_vieneu
-                await generate_tts_vieneu(text, temp_raw, voice=voice_param)
+                await generate_tts_vieneu(text, temp_raw, voice=voice_param, on_fallback=mark_fallback)
 
             # ĐO VÀ CĂN TỐC ĐỘ THEO KHOẢNG ĐỌC MỤC TIÊU (Codex Plan - Điểm 1 & 2)
             _, actual_duration_s, speed_ratio = await fit_audio_file(
@@ -449,7 +452,10 @@ async def generate_single_tts(segment, output_folder, voice_source, voice_param,
                 "end": segment.start.total_seconds() + actual_duration_s,
                 "actual_audio_duration": actual_duration_s,
                 "speed_ratio": speed_ratio,
-                "content": text
+                "content": display_text,
+                "display_text": display_text,
+                "spoken_text": text,
+                "provider_fallback": fallback,
             }
         except Exception as e:
             from v1_speech_guard import SpeechTimingError
@@ -466,8 +472,6 @@ async def generate_single_tts(segment, output_folder, voice_source, voice_param,
             
     raise TTSIncompleteError(f"Locked-voice TTS failed for cue {segment.index}; successful audio retained") from last_error
 
-
-from v1_speech_guard import MAX_EMERGENCY_SPEED, natural_speed_limit
 
 MAX_NATURAL_SPEED = natural_speed_limit()
 
@@ -506,7 +510,7 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
     import v1_speech_guard as _speech_guard_mod
     from v1_speech_guard import coalesce_tiny_same_voice_cues, validate_speech_timeline, SpeechTimingError, vietnamese_spoken_seconds
     from config.env import env_flag
-    emergency_enabled = env_flag("V1_ALLOW_EMERGENCY_SPEED", True)
+    emergency_enabled = env_flag("V1_ALLOW_EMERGENCY_SPEED", False)
     emergency_speed_cap = float(globals().get("MAX_EMERGENCY_SPEED") or getattr(_speech_guard_mod, "MAX_EMERGENCY_SPEED", 1.75))
     if segment_voices:
         for seg in translated_segments:
@@ -551,17 +555,14 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
             hard_max = windows.get(seg.index, (seg.end - seg.start).total_seconds())
             key = voice_cache_key(seg, seg_source, seg_param, max_duration=hard_max)
             path = os.path.join(output_folder, f"{seg.index}.mp3")
-            duration = read_voice_cache(path, key, seg.content.strip(), max_duration=hard_max)
+            cache_meta = {}
+            duration = read_voice_cache(path, key, seg.content.strip(), max_duration=hard_max, metadata=cache_meta)
             if duration is not None:
-                cached_content = seg.content.strip()
-                try:
-                    from ai.v1_pronoun_policy import apply_voice_address_policy
-                    cached_content = apply_voice_address_policy(cached_content, seg_source, seg_param)
-                except Exception as policy_err:
-                    logger.debug("Voice address policy skipped: %s", policy_err)
+                display, spoken = prepare_voice_text(seg.content, seg_source, seg_param)
                 return dict(index=seg.index, path=path, start=seg.start.total_seconds(),
                             end=seg.start.total_seconds() + duration, actual_audio_duration=duration,
-                            content=cached_content)
+                            content=display, display_text=display, spoken_text=spoken,
+                            speed_ratio=cache_meta.get("speed_ratio", 1.0), provider_fallback=False)
             
             result = None
             for attempt in range(4):
@@ -592,10 +593,12 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
                     content=seg.content.strip(), error=f"TTS segment {seg.index} thất bại với giọng đã khóa {seg_source}/{seg_param}"
                 )
             
-            # Ghi nhận cache version 8
+            # Fallback audio must not replace the requested provider's cache.
             if os.path.exists(path) and os.path.getsize(path) > 128 and result.get("actual_audio_duration", 0) > 0.1:
-                if result["actual_audio_duration"] <= hard_max + 0.005 and result.get("speed_ratio", 1.0) <= MAX_NATURAL_SPEED:
-                    write_voice_cache(path, key, result["actual_audio_duration"], seg.content.strip())
+                if (not result.get("provider_fallback") and result["actual_audio_duration"] <= hard_max + 0.005
+                        and result.get("speed_ratio", 1.0) <= MAX_NATURAL_SPEED):
+                    write_voice_cache(path, key, result["actual_audio_duration"], seg.content.strip(),
+                                      speed_ratio=result.get("speed_ratio", 1.0))
             else:
                 if os.path.exists(path):
                     try: os.remove(path)
@@ -674,11 +677,11 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
         r["actual_audio_duration"] = fitted_duration
         r["end"] = float(r["start"]) + fitted_duration
         r["speed_ratio"] = previous_speed * extra_speed
-        if fitted_duration <= hard_max + 0.005 and r["speed_ratio"] <= MAX_NATURAL_SPEED:
+        if not r.get("provider_fallback") and fitted_duration <= hard_max + 0.005 and r["speed_ratio"] <= MAX_NATURAL_SPEED:
             seg_source = getattr(seg, "voice_source", None) or voice_source
             seg_param = getattr(seg, "voice_param", None) or voice_param
             key = voice_cache_key(seg, seg_source, seg_param, max_duration=hard_max)
-            write_voice_cache(r["path"], key, fitted_duration, seg.content.strip())
+            write_voice_cache(r["path"], key, fitted_duration, seg.content.strip(), speed_ratio=r["speed_ratio"])
 
     post_tts_overly_long = []
     for seg in translated_segments:
@@ -739,6 +742,8 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
         if cues_to_re_render:
             re_results = await asyncio.gather(*(run_one(seg) for seg in cues_to_re_render), return_exceptions=True)
             re_errors = [r for r in re_results if isinstance(r, BaseException)]
+            if any(r is None for r in re_results):
+                raise TTSIncompleteError("Missing condensed speech; stale dialogue is not published")
             re_errors.extend(TTSIncompleteError(r["error"]) for r in re_results
                              if isinstance(r, dict) and r.get("error"))
             if re_errors:
@@ -810,6 +815,8 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
         if cues_to_re_render:
             re_results = await asyncio.gather(*(run_one(seg) for seg in cues_to_re_render), return_exceptions=True)
             re_errors = [r for r in re_results if isinstance(r, BaseException)]
+            if any(r is None for r in re_results):
+                raise TTSIncompleteError("Missing final speech; stale dialogue is not published")
             re_errors.extend(TTSIncompleteError(r["error"]) for r in re_results
                              if isinstance(r, dict) and r.get("error"))
             if re_errors:
@@ -987,5 +994,7 @@ async def generate_dubbing_audio(translated_segments, output_folder, voice_sourc
             )
 
     final_results = [res_by_idx[seg.index] for seg in translated_segments if seg.index in res_by_idx]
+    if len(final_results) != len(translated_segments):
+        raise TTSIncompleteError("Incomplete speech timeline; missing cue audio")
     validate_speech_timeline(final_results, total_duration=video_duration, max_speed=MAX_NATURAL_SPEED)
     return final_results

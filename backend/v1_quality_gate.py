@@ -8,7 +8,6 @@ Lỗi toàn vẹn nghiêm trọng luôn bị chặn trước khi giao video, k�
 from __future__ import annotations
 
 import os
-import json
 import math
 import logging
 import time
@@ -16,6 +15,7 @@ from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+from pipeline_v2.atomic_io import atomic_write_json
 
 try:
     from .v1_stage_metrics import stage
@@ -1059,7 +1059,7 @@ def run_quality_gate(
     qc_dir.mkdir(parents=True, exist_ok=True)
     report_file = qc_dir / f"{job_id}.qc.json"
     try:
-        report_file.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(report_file, report.to_dict())
         logger.info(f"[QUALITY_GATE] Đã xuất báo cáo QC cho job {job_id} -> {report_file.name} ({overall})")
     except Exception as save_err:
         logger.warning(f"[QUALITY_GATE] Không thể ghi file báo cáo QC: {save_err}")

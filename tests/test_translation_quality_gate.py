@@ -230,6 +230,21 @@ def test_uppercase_g_slang_or_tech_not_parsed_as_grams():
         assert "Câu 1 sai số lượng, số đo hoặc đơn vị" in reasons
 
 
+def test_untranslated_english_sentence_rejected_when_translating_to_vietnamese():
+    ok, reasons = validate_translation_batch_quality(
+        ["You want to sleep?"],
+        ["You want to sleep?"],
+    )
+    assert not ok
+    assert any("tiếng Anh chưa dịch" in r for r in reasons)
+
+    ok_vi, reasons_vi = validate_translation_batch_quality(
+        ["You want to sleep?"],
+        ["Bạn muốn đi ngủ à?"],
+    )
+    assert ok_vi and reasons_vi == []
+
+
 @pytest.mark.parametrize("source,faithful", [
     ("另外一个是我给纪念卡组里面大的那一张", "Cái còn lại là tấm lớn đó trong bộ thẻ kỷ niệm"),
     ("同一张的大卡册的火焰也是这样做的", "Trang rời của cuốn sổ lớn cùng loại cũng làm như vậy"),

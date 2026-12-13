@@ -442,7 +442,8 @@ class BatchTests(unittest.TestCase):
         def provider(text, path, param):
             sf.write(path, np.full(25600, .1), 16000, format="WAV")
 
-        with patch.dict(sys.modules, {TEST_PACKAGE + ".ai.v1_voice_cache": fake_cache}), patch.object(
+        with patch.dict(os.environ, {"V1_ALLOW_EMERGENCY_SPEED": "1"}), patch.dict(
+                sys.modules, {TEST_PACKAGE + ".ai.v1_voice_cache": fake_cache}), patch.object(
                 voice, "_run_capcut_tts", side_effect=provider), patch.object(
                 translation, "condense_vietnamese_subtitles_batch", return_value={}):
             result = asyncio.run(voice.generate_dubbing_audio(cues_on, str(SCRATCH / "emergency-fit-on"),

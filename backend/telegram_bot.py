@@ -127,7 +127,9 @@ sys.path.insert(0, os.path.dirname(__file__))
 from telegram_access import install_access_gate, load_allowed_chat_ids
 import job_tracker
 from config.paths import is_downloader_save_dir
+from batch_control import BatchStopRequested
 from pipeline_v2.atomic_io import atomic_copy_file, atomic_write_json
+from telegram_queue_monitor import MonitoredQueue, PERSISTED_JOB_FIELDS, QueuePersistenceError
 
 # Đảm bảo console hỗ trợ UTF-8 để không bị lỗi UnicodeEncodeError
 import io
@@ -969,7 +971,8 @@ async def cmd_cloud(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'cloud_gpu': gpu_type,
         }
 
-    await global_queue.put(prepare_telegram_job(job_data))
+    if not await _admit_submission(update, [prepare_telegram_job(job_data)]):
+        return
     await update.message.reply_text(
         f"🚀 *ĐÃ THÊM VÀO HÀNG ĐỢI CLOUD GPU ({gpu_type})!*\n\n"
         f"📁 *Nguồn:* `{Path(raw_input).name if not is_url else raw_input[:60]}`\n"
@@ -1129,7 +1132,6 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 import re
 
-from telegram_queue_monitor import MonitoredQueue, PERSISTED_JOB_FIELDS
 from v1_retry_policy import MAX_AUTOMATIC_RETRIES, is_transient_network_error, should_retry_job
 global_queue = MonitoredQueue()
 queue_counter = 0
@@ -1142,6 +1144,21 @@ def _reserve_queue_positions(count=1):
     first_position = queue_counter + 1
     queue_counter += count
     return first_position
+
+
+async def _admit_submission(update, jobs):
+    global queue_counter
+    try:
+        global_queue.put_many_nowait(jobs)
+    except QueuePersistenceError:
+        queue_counter -= len(jobs)
+        await update.message.reply_text(
+            "Không lưu được hàng đợi. Chưa nhận video; hãy kiểm tra dung lượng ổ đĩa và gửi lại."
+        )
+        return False
+    return True
+
+
 worker_task = None
 _prefetch_tasks = set()
 GLOBAL_BOT_APP = None
@@ -1224,6 +1241,7 @@ def clear_network_retries():
 
 async def process_due_network_retries(now=None):
     """Move due persisted retries back into the live queue exactly once per job_id."""
+    global queue_counter
     now = time.time() if now is None else float(now)
     state = _load_network_retry_state()
     records = state["jobs"]
@@ -1251,11 +1269,13 @@ async def process_due_network_retries(now=None):
         if due > now or job_id == active_id:
             continue
         if job_id in queued_ids:
+            if not global_queue.publish():
+                continue
             records.pop(job_id, None)
             _network_retry_jobs.pop(job_id, None)
             changed = True
             continue
-        job = _network_retry_jobs.pop(job_id, None)
+        job = _network_retry_jobs.get(job_id)
         if job is None:
             stored = record.get("job") if isinstance(record.get("job"), dict) else {}
             job = {field: stored.get(field) for field in _RETRY_JOB_FIELDS}
@@ -1264,6 +1284,7 @@ async def process_due_network_retries(now=None):
                 or not (job.get("url") or job.get("file_id") or
                         (job.get("type") == "local_file" and job.get("video_path")))):
             records.pop(job_id, None)
+            _network_retry_jobs.pop(job_id, None)
             changed = True
             continue
         try:
@@ -1271,10 +1292,17 @@ async def process_due_network_retries(now=None):
         except (TypeError, ValueError):
             logger.warning("Dropping invalid Telegram network retry %s", job_id, exc_info=True)
             records.pop(job_id, None)
+            _network_retry_jobs.pop(job_id, None)
             changed = True
             continue
         job["pos"] = _reserve_queue_positions()
-        await global_queue.put(job)
+        try:
+            global_queue.put_many_nowait((job,))
+        except QueuePersistenceError:
+            queue_counter -= 1
+            logger.warning("Keeping delayed retry %s until the queue can be saved", job_id)
+            break
+        _network_retry_jobs.pop(job_id, None)
         records.pop(job_id, None)
         changed = True
         enqueued += 1
@@ -1799,7 +1827,7 @@ async def run_pipeline_v1_for_telegram(video_path, job, status_msg):
         video_path=video_path,
         job_id=job["job_id"],
         output_dir=out_dir,
-        delivery_path=Path(OUTPUT_DIR) / f"Dubbed_{safe_stem}.mp4",
+        default_delivery_dir=OUTPUT_DIR,
         user_mode=job.get("video_mode") or job["job_overrides"].get("feature_flags", {}).get("V1_VIDEO_MODE", "AUTO"),
         overrides=job["job_overrides"],
         progress_callback=progress,
@@ -1899,8 +1927,8 @@ async def _download_job_source(job, status_msg=None, *, reload_downloader=True) 
 
 
 async def _process_telegram_job(job):
+    global queue_counter
     import shared_state
-    from batch_processor import BatchStopRequested
     from pipeline_v2.download_validation import probe_downloaded_video
     from v1_checkpoint import fingerprint
     from v1_quality_gate import CriticalQualityError
@@ -2056,12 +2084,17 @@ async def _process_telegram_job(job):
                 return {"status": "retry_scheduled", "job_id": job["job_id"], "message": message}
         elif can_retry:
             retry = dict(job, retry_count=int(job.get("retry_count") or 0) + 1, pos=_reserve_queue_positions())
-            global_queue.requeue_nowait(job, retry)
-            message = f"Đã xếp cuối hàng chờ để thử lại lần {attempts + 1}/{MAX_AUTOMATIC_RETRIES}."
-            await safe_edit_status(
-                status_msg, f"Xử lý gặp lỗi: {str(exc)[:300]}\n{message}",
-            )
-            return {"status": "retry_queued", "job_id": job["job_id"], "message": message}
+            try:
+                global_queue.requeue_nowait(job, retry)
+            except QueuePersistenceError:
+                queue_counter -= 1
+                exc = QueuePersistenceError("Không lưu được lượt thử lại; hãy kiểm tra ổ đĩa và gửi lại video.")
+            else:
+                message = f"Đã xếp cuối hàng chờ để thử lại lần {attempts + 1}/{MAX_AUTOMATIC_RETRIES}."
+                await safe_edit_status(
+                    status_msg, f"Xử lý gặp lỗi: {str(exc)[:300]}\n{message}",
+                )
+                return {"status": "retry_queued", "job_id": job["job_id"], "message": message}
         job_tracker.set_error(name, str(exc), fatal=True)
         reason = " do lỗi mạng" if network_failure else ""
         exhausted = f"\nĐã dùng hết {MAX_AUTOMATIC_RETRIES} lượt thử lại." if attempts >= MAX_AUTOMATIC_RETRIES and not stopped else ""
@@ -2126,7 +2159,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         })
         for position, url in enumerate(urls, start=first_position)
     ]
-    global_queue.put_many_nowait(jobs)
+    if not await _admit_submission(update, jobs):
+        return
 
     await update.message.reply_text(
         f"✅ Đã thêm {len(urls)} link vào hàng đợi.\n"
@@ -2157,7 +2191,7 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     position = _reserve_queue_positions()
     _ensure_video_worker()
-    await global_queue.put(prepare_telegram_job({
+    job = prepare_telegram_job({
         'type': 'video',
         'pos': position,
         'update': update,
@@ -2165,7 +2199,9 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'file_id': file_obj.file_id,
         'filename': filename,
         'voice_mode': captured_mode,
-    }))
+    })
+    if not await _admit_submission(update, [job]):
+        return
     
     remaining = global_queue.qsize()
     await update.message.reply_text(

@@ -897,6 +897,7 @@ HTML = """<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name=
       <div class="preview-chips-container">
         <span class="chips-label">Thử nhanh các giọng tiêu biểu:</span>
         <div class="chips-grid">
+          <button type="button" class="voice-chip" id="chip-vieneu-chimai" onclick="selectVoiceForPreview('vieneu-chimai')">🔥 Chị Mai (VieNeu)</button>
           <button type="button" class="voice-chip" id="chip-vieneu-haidang" onclick="selectVoiceForPreview('vieneu-haidang')">🔥 Hải Đăng (VieNeu)</button>
           <button type="button" class="voice-chip" id="chip-vieneu-maianh" onclick="selectVoiceForPreview('vieneu-maianh')">🔥 Mai Anh (VieNeu)</button>
           <button type="button" class="voice-chip" id="chip-vieneu-trucly" onclick="selectVoiceForPreview('vieneu-trucly')">🔥 Trúc Ly (VieNeu)</button>

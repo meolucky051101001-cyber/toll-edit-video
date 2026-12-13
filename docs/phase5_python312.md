@@ -58,11 +58,17 @@ Snapshot này mô tả môi trường trên máy hiện tại, không phải b�
   `file:` đúng metadata. Đường dẫn build gốc đã mất; ngày 01/11/2026 đã phục hồi
   wheel từ các file đang cài sau khi đối chiếu SHA256/size với RECORD. Đã cài lại
   offline bằng `--no-deps --no-index` chỉ trong venv_py312, xác nhận cả 8 file mã
-  nguồn giữ nguyên hash và pip check sạch. Lock hiện trỏ tới
-  `backups/wheels/capcut_tts_api-1.0.0-py3-none-any.whl`, có hash trong URL.
-  Đây là archive phục hồi, không khẳng định giống từng byte wheel gốc hoặc có
-  chữ ký nhà phát hành. Wheel được ignore, cần sao lưu riêng cùng lock khi chuyển
-  máy; xem [báo cáo chuẩn bị Phase 7](pre_phase7_hardening.md).
+  nguồn giữ nguyên hash và pip check sạch. Chạy `python -m pip install -r requirements.lock`
+  từ thư mục gốc của dự án. Lock dùng bản wheel trong `backend/cloud/gpu_scripts/`
+  đã đối chiếu cùng SHA-256 với bản phục hồi. Trình đóng gói kiểm tra lại hash.
+  Đây không phải xác nhận chữ ký của nhà phát hành.
+- VieNeu (`vieneu==3.8.5`) là tùy chọn. Hồ sơ Chị Mai phải được cài riêng tại
+  `backend/assets/chi_mai_profile.json` hoặc `backend/assets/ref_chi_mai.wav`.
+  Không đưa hai file này lên Git hoặc vào ZIP. Khi không có tài nguyên, giọng
+  CapCut Mai vẫn dùng CapCut. Preflight hiển thị tình trạng tài nguyên tại máy.
+- Kiểm thử Studio bằng `python -B scripts/studio_acceptance.py` cần Playwright,
+  Chromium (`python -m playwright install chromium`), FFmpeg và ffprobe trên PATH.
+  Script dùng workspace tạm và giả lập các nhà cung cấp AI.
 - Torch 2.5.1+cu124 / TorchAudio 2.5.1+cu124 / TorchVision 0.20.1+cu124 cần nguồn
   wheel CUDA phù hợp. `pip freeze` không lưu cấu hình index đã dùng lúc cài.
 - Python base của venv_py312 nằm trong cache runtime Codex, được ghi trong

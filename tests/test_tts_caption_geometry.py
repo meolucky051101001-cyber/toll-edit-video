@@ -5,6 +5,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from backend.subtitle_blur import collect_source_blur_boxes
+from backend.ass_utils import sync_and_clamp_subtitles
 from backend.v1_speech_guard import coalesce_tiny_same_voice_cues
 
 
@@ -23,6 +24,18 @@ def cue(index, start, end, tracks=(), *, status="located", verified=True, best=N
               visual_sub_to_speech=True, visual_start_sec=start, visual_end_sec=end,
               tracking_blocks=tracks, best_block=best or (tracks[0] if tracks else None),
               ocr_mask_status=status, geometry_verified=verified)
+
+
+def test_subtitles_follow_measured_dub_starts_without_moving_source_masks():
+    segments = [cue(2, .25, .9, [block(.25, .9)]), cue(5, 1, 2, [block(1, 2)])]
+    original = collect_source_blur_boxes(segments)
+    sync_and_clamp_subtitles(segments, [
+        {"index": 5, "start": 1.5, "duration": .65},
+        {"index": 2, "start": 0, "actual_audio_duration": 1.45},
+    ])
+    assert [s.start.total_seconds() for s in segments] == [0, 1.5]
+    assert [s.end.total_seconds() for s in segments] == [1.45, 2.15]
+    assert collect_source_blur_boxes(segments) == original
 
 
 def test_tiny_cue_merge_keeps_exact_source_fragments_and_gaps():

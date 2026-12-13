@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -114,6 +115,36 @@ class RetentionTests(unittest.TestCase):
             self.manager.save_manifest(self.manifest)
         self.assertGreater(cleaner.clean_stale_workspace_jobs(self.ws), 0)
         self.assertTrue(self.audio.exists())
+
+    def test_maintenance_scans_once_and_protects_delayed_retries_under_disk_pressure(self):
+        old = time.time() - 48 * 3600
+        with patch("v1_checkpoint.time.time", return_value=old):
+            self.manager.save_manifest(self.manifest)
+            for i in range(4):
+                self.manifest.job_id = f"other_{i}"
+                self.manifest.effective_config["output_dir"] = str(self.ws / f"missing_{i}")
+                self.manager.save_manifest(self.manifest)
+        retry = self.ws / "bot_system" / "telegram_retry_state.json"
+        job = {"resume_state": {"source_path": str(self.source)}}
+        retry.write_text(json.dumps({"jobs": {"later": {"job": job}}}), encoding="utf-8")
+        with patch.object(cleaner, "_job_manifests", wraps=cleaner._job_manifests) as scan, \
+                patch.object(cleaner, "get_disk_free_gb", return_value=0), \
+                patch.object(cleaner, "_verified_delivery", wraps=cleaner._verified_delivery) as verify:
+            result = cleaner.run_full_retention_maintenance(self.ws)
+        self.assertGreater(result["freed_bytes"], 0)
+        self.assertTrue(self.source.exists())
+        scan.assert_called_once()
+        verify.assert_called_once()
+
+    def test_unreadable_manifest_or_retry_state_disables_deletion(self):
+        bad = self.ws / "bot_system" / "telegram_retry_state.json"
+        bad.write_text("{", encoding="utf-8")
+        with patch.object(cleaner, "get_disk_free_gb", return_value=0):
+            self.assertEqual(cleaner.clean_stale_downloads(self.source.parent), 0)
+        (self.manager.manifest_dir / "interrupted.manifest.json").write_text("{", encoding="utf-8")
+        self.assertEqual(cleaner.clean_stale_workspace_jobs(self.ws, max_age_hours=0), 0)
+        self.assertTrue(self.scratch.exists())
+        self.assertTrue(self.source.exists())
 
     def test_manifest_flushes_before_publish_and_keeps_old_state_on_failure(self):
         import importlib

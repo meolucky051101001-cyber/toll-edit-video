@@ -5,7 +5,9 @@ import os
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-if (len(sys.argv) > 4 and sys.argv[4] in ("vieneu", "vie-tts")) or (
+from ai.vieneu_tts_service import uses_vieneu
+
+if (len(sys.argv) > 5 and uses_vieneu(sys.argv[4], sys.argv[5])) or (
     len(sys.argv) > 7 and sys.argv[7] not in ("", "None", "null")
 ):
     try:

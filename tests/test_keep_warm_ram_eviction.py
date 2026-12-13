@@ -54,6 +54,12 @@ def test_ample_ram_keeps_workers_warm(gate):
     assert gate("speech_asr", available_mb=8000) == []
 
 
+def test_recheck_ram_after_each_close_spares_other_workers(gate, monkeypatch):
+    readings = iter([1500, None])
+    monkeypatch.setattr(gk, "_available_ram_below_keep_warm_floor", lambda: next(readings))
+    assert gate("ai_tts", available_mb=1500) == ["ocr"]
+
+
 def test_eviction_floor_can_be_disabled(gate, monkeypatch):
     monkeypatch.setenv("V1_KEEP_WARM_EVICT_BELOW_MB", "0")
     assert gate("visual_ocr", available_mb=500) == []

@@ -130,7 +130,14 @@ async def generate_tts_audio_v2(
                 elif mapped_voice in {"banmai", "leminh", "myan", "thuminh", "giahuy"}:
                     await generate_tts_fpt(text, str(raw), api_key, voice=mapped_voice)
                 elif mapped_voice.startswith(("BV", "multi_", "vi_")) or voice_source == "capcut":
-                    await asyncio.to_thread(_run_capcut_tts, text, str(raw), mapped_voice)
+                    from ai.vieneu_tts_service import run_capcut_or_cloned_mai_sync
+                    await asyncio.to_thread(
+                        run_capcut_or_cloned_mai_sync,
+                        text,
+                        str(raw),
+                        mapped_voice,
+                        lambda: _run_capcut_tts(text, str(raw), mapped_voice),
+                    )
                 elif voice_source == "fpt":
                     await generate_tts_fpt(text, str(raw), api_key, voice=mapped_voice)
                 elif voice_source == "edge":
@@ -138,10 +145,24 @@ async def generate_tts_audio_v2(
                         mapped_voice, allow_capcut_rescue=False
                     )
                 else:
-                    await asyncio.to_thread(_run_capcut_tts, text, str(raw), mapped_voice)
+                    from ai.vieneu_tts_service import run_capcut_or_cloned_mai_sync
+                    await asyncio.to_thread(
+                        run_capcut_or_cloned_mai_sync,
+                        text,
+                        str(raw),
+                        mapped_voice,
+                        lambda: _run_capcut_tts(text, str(raw), mapped_voice),
+                    )
             elif voice_source == "capcut":
                 capcut_v = "BV075_streaming" if (enable_auto_gender and seg_gender == "male") else voice_param
-                await asyncio.to_thread(_run_capcut_tts, text, str(raw), capcut_v)
+                from ai.vieneu_tts_service import run_capcut_or_cloned_mai_sync
+                await asyncio.to_thread(
+                    run_capcut_or_cloned_mai_sync,
+                    text,
+                    str(raw),
+                    capcut_v,
+                    lambda: _run_capcut_tts(text, str(raw), capcut_v),
+                )
             elif voice_source == "edge":
                 edge_v = (
                     "vi-VN-NamMinhNeural"

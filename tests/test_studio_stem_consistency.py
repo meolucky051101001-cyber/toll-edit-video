@@ -100,6 +100,47 @@ class StemConsistencyApiTests(unittest.TestCase):
             "final",
         )
 
+    def test_female_output_dir_detected_as_final_and_streamable_and_used_by_apply_edits(self):
+        root = Path(self._tmp.name)
+        output_dir = root / "banve"
+        female_dir = root / "ve"
+        output_dir.mkdir()
+        female_dir.mkdir()
+        (self.downloads_dir / "vid_fem.mp4").write_bytes(b"RAW")
+        dubbed = female_dir / "Dubbed_vid_fem.mp4"
+        dubbed.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 1024)
+
+        seen_inputs = []
+
+        def fake_apply(src, clips, dest, **kwargs):
+            seen_inputs.append(Path(src))
+            Path(dest).write_bytes(b"EDITED")
+            return True
+
+        with patch.object(workflow_api, "OUTPUT_DIR", output_dir), \
+                patch.dict("os.environ", {"V1_FEMALE_OUTPUT_DIR": str(female_dir)}), \
+                patch.object(workflow_api, "_valid_final_video", return_value=True):
+            arts = workflow_api.safe_check_job_artifacts("vid_fem", defer_media=True)
+            self.assertTrue(arts["step6"])
+            self.assertTrue(workflow_api.is_safe_stream_path(dubbed))
+            self.assertEqual(workflow_api._resolve_timeline_source_video("vid_fem", "final"), dubbed)
+
+            vd = self.client.get("/api/workflow/video-data", params={"stem": "vid_fem"})
+            self.assertEqual(vd.status_code, 200, vd.text)
+            payload = vd.json()
+            self.assertTrue(payload["has_final"])
+            self.assertIn("Dubbed_vid_fem.mp4", payload["final_video_url"])
+
+            with patch.object(workflow_api, "_apply_timeline_edits_file", side_effect=fake_apply), \
+                    patch.object(workflow_api.subprocess, "run"):
+                res = workflow_api._execute_apply_edits({
+                    "stem": "vid_fem",
+                    "clips": [{"start": 0.0, "end": 1.0}],
+                    "target_version": "final",
+                })
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(seen_inputs, [dubbed])
+
 
 if __name__ == "__main__":
     unittest.main()

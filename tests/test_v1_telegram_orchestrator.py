@@ -60,7 +60,8 @@ class TelegramV1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args["overrides"]["bgm_volume_db"], -17)
         self.assertEqual(args["user_mode"], "SHORT")
         self.assertTrue(args["resume_if_possible"])
-        self.assertEqual(args["delivery_path"], self.root / "delivery" / "Dubbed_input.mp4")
+        self.assertIsNone(args.get("delivery_path"))
+        self.assertEqual(Path(args["default_delivery_dir"]), self.root / "delivery")
         self.assertFalse(args["stop_checker"]())
         bot.shared_state.stop_requested = True
         self.assertTrue(args["stop_checker"]())

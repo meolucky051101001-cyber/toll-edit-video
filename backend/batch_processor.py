@@ -88,14 +88,11 @@ import shared_state
 import job_tracker
 from pipeline_v2.atomic_io import atomic_copy_file, atomic_write_json
 from batch_checkpoint import fingerprint
+from batch_control import BatchStopRequested
 from pipeline_v2.download_validation import probe_downloaded_video
 import json
 
 SUPPORTED_EXTENSIONS = ('.mp4', '.mkv', '.mov', '.avi', '.webm', '.flv', '.m4v')
-
-
-class BatchStopRequested(RuntimeError):
-    """Raised at safe checkpoints when the user asks the batch to stop."""
 
 
 def _stop_requested() -> bool:

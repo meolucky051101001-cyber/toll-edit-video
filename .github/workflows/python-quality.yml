@@ -38,6 +38,14 @@ jobs:
           python -m pip install -r requirements/requirements-dev.txt
       - name: Check Python names and runtime errors with Ruff
         run: python -m ruff check .
+      - name: Ensure FFmpeg and ffprobe are available for media fixtures
+        shell: pwsh
+        run: |
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue) -or !(Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+          ffmpeg -version
+          ffprobe -version
       - name: Run core, shutdown scope, retired entrypoints, release policy, and health unit tests
         # Note: This lightweight CPU lane verifies deterministic unit/contract boundaries
         # without production .env, GPU/NVENC, or heavyweight ML model weights.
@@ -68,8 +76,16 @@ jobs:
           tests/test_ocr_adaptive_sampling.py
           tests/test_narration_source_policy.py
           tests/test_v1_voice_ocr_optimization.py
+          tests/test_v1_tech_pronunciation.py
+          tests/test_v1_ocr_render_streams.py
+          tests/test_tts_provider_resilience.py
+          tests/test_v1_retention_and_timing.py
           tests/test_telegram_progress.py
           tests/test_telegram_prefetch.py
+          tests/test_v1_telegram_bulk.py
+          tests/test_v1_telegram_network_retry.py
+          tests/test_v1_telegram_orchestrator.py
+          tests/test_queue_recovery_review.py
           tests/test_qc_stage_progress.py
           tests/test_runtime_lock_regressions.py
           tests/test_environment_isolation.py
@@ -103,6 +119,16 @@ jobs:
           tests/test_pipeline_v2_failure_semantics.py
           tests/test_path_hardening.py
           tests/test_studio_render_safety.py
+          tests/test_studio_export_lifecycle.py
+          tests/test_studio_render_lifecycle.py
+          tests/test_studio_project_store.py
+          tests/test_studio_media_import.py
+          tests/test_studio_timeline_metadata.py
+          tests/test_studio_thumbnail_source.py
+          tests/test_studio_stability.py
+          tests/test_studio_title_frames.py
+          tests/test_timeline_project_api.py
+          tests/test_studio_stem_consistency.py
           tests/test_stop_flag_hygiene.py
           tests/test_v1_shutdown_scope.py
           tests/test_shutdown_review_regressions.py

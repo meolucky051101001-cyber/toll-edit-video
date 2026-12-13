@@ -244,6 +244,20 @@ class ManifestManager:
                 saved[key] = dict(value)
         self.save_manifest(manifest)
 
+    def record_qc_skipped(self, job_id: str) -> None:
+        manifest = self.load_manifest(job_id)
+        if not manifest:
+            return
+        previous = manifest.stages.get("quality_gate", {})
+        manifest.stages["quality_gate"] = {
+            **_pending_stage(), "status": "skipped", "completed_at": time.time(),
+            "retry_count": previous.get("retry_count", 0), "metrics": {"policy": "OFF"},
+        }
+        manifest.current_stage = "quality_gate"
+        manifest.status = "awaiting_publish"
+        manifest.error_message = None
+        self.save_manifest(manifest)
+
     def record_stage_complete(
         self,
         job_id: str,

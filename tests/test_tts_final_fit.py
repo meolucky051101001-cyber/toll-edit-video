@@ -270,6 +270,16 @@ def test_follow_delay_can_be_disabled(run_pair, monkeypatch):
         run_pair([(0.0, "Gì?", 0.696, 1.0), (0.38, long_line, 4.25, 1.0)], video_duration=4.70)
 
 
+def test_speed_above_natural_limit_requires_explicit_emergency_opt_in(monkeypatch):
+    monkeypatch.delenv("V1_ALLOW_EMERGENCY_SPEED", raising=False)
+    audio = [{"index": 1, "start": 0, "path": "fixture", "speed_ratio": 1.7}]
+    with pytest.raises(guard.SpeechTimingError):
+        guard.validate_speech_timeline(audio, measure=lambda _: 1.0)
+    monkeypatch.setenv("V1_ALLOW_EMERGENCY_SPEED", "1")
+    checked = guard.validate_speech_timeline(audio, measure=lambda _: 1.0)
+    assert checked[0]["speed_ratio"] == 1.7
+
+
 def test_fitting_cues_keep_their_original_starts(run_pair):
     result, fits = run_pair([(0.0, "Xin chào", 0.8, 1.0), (1.2, "các bạn", 0.9, 1.0)], video_duration=3.0)
 

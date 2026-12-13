@@ -3,7 +3,7 @@ import math
 from collections import Counter
 from difflib import SequenceMatcher
 
-OCR_GEOMETRY_VERSION = 10
+OCR_GEOMETRY_VERSION = 11
 
 
 class OCRGeometryError(RuntimeError):
@@ -186,4 +186,3 @@ def validate_mask_geometry(segments, strict=None):
             raise OCRGeometryError(msg)
         import logging
         logging.getLogger(__name__).warning('[OCR_GEOMETRY] ⚠️ ' + msg)
-

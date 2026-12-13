@@ -15,6 +15,7 @@ import shutil
 import hashlib
 import html
 import math
+import secrets
 import job_tracker
 from v1_integrity_errors import PipelineStateError
 from pathlib import Path
@@ -47,6 +48,7 @@ from workflow_helpers import (
     _STEM_MAX_LEN,
     _ass_time,
     _atempo_chain,
+    align_subtitle_texts,
     _backup_srt_before_render,
     _build_music_filter_lines,
     _build_tts_mix_filter_lines,
@@ -74,6 +76,12 @@ from workflow_helpers import (
     safe_hex_color,
     safe_stem,
     safe_version,
+)
+from studio_project_store import ProjectConflictError, ProjectValidationError, load_project, project_revision, save_project
+from studio_media_import import MediaImportError, import_uploaded_video
+from studio_title_frames import (
+    normalize_title_clip, title_ass_parts, title_hidden_intervals,
+    normalize_intervals, hide_ass_captions, hide_srt_captions,
 )
 
 try:
@@ -498,15 +506,17 @@ def build_custom_ass_file(job_dir: Path, cfg: Dict[str, Any], tw: int = 1080, th
         # Đồng bộ nội dung phụ đề mới nhất từ translated.srt (khi người dùng sửa chữ / dịch lại / kéo vị trí trong Studio)
         # nhưng vẫn giữ nguyên 100% các hộp che OCR (BgStyle) của bản gốc!
         trans_srt = job_dir / "translated.srt"
-        if not localized and trans_srt.is_file():
+        has_snapshot = "_studio_translated_srt_snapshot" in cfg
+        snapshot_text = cfg.get("_studio_translated_srt_snapshot")
+        if (has_snapshot and snapshot_text is not None) or (not has_snapshot and not localized and trans_srt.is_file()):
             try:
                 pos_x_cfg = float(cfg.get("sub_pos_x_pct", 0.50))
                 pos_y_cfg = float(cfg.get("sub_pos_y_pct", 0.80))
                 pos_changed = abs(pos_x_cfg - 0.50) > 0.015 or abs(pos_y_cfg - 0.80) > 0.015
-                srt_newer = trans_srt.stat().st_mtime > orig_ass.stat().st_mtime + 0.5
-                if srt_newer or pos_changed:
-                    srt_cues = parse_srt(trans_srt.read_text(encoding="utf-8", errors="replace"))
-                    if srt_cues:
+                srt_newer = not has_snapshot and trans_srt.stat().st_mtime > orig_ass.stat().st_mtime + 0.5
+                if has_snapshot or srt_newer or pos_changed:
+                    srt_cues = parse_srt(snapshot_text if has_snapshot else trans_srt.read_text(encoding="utf-8", errors="replace"))
+                    if srt_cues or has_snapshot:
                         m_rx = re.search(r"PlayResX:\s*(\d+)", ass_text)
                         m_ry = re.search(r"PlayResY:\s*(\d+)", ass_text)
                         play_w = int(m_rx.group(1)) if m_rx else tw
@@ -574,6 +584,45 @@ WORKSPACE = PATHS.workspace
 INPUT_DIR = PATHS.input_dir
 OUTPUT_DIR = PATHS.output_dir
 DOWNLOADS_DIR = WORKSPACE / "downloads"
+
+
+def _delivered_output_dirs() -> List[Path]:
+    """Danh sách thư mục xuất thành phẩm (OUTPUT_DIR + V1_FEMALE_OUTPUT_DIR nếu hợp lệ)."""
+    dirs: List[Path] = []
+    seen = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if not p:
+            return
+        try:
+            res = p.resolve()
+            if p.is_dir() and res not in seen:
+                seen.add(res)
+                dirs.append(p)
+        except OSError:
+            pass
+
+    _add(OUTPUT_DIR)
+    female_env = os.getenv("V1_FEMALE_OUTPUT_DIR")
+    if female_env is not None:
+        raw_female = female_env.strip()
+        if raw_female:
+            _add(Path(raw_female))
+    elif OUTPUT_DIR == PATHS.output_dir:
+        _add(Path(r"D:\Vẽ"))
+    return dirs
+
+
+def _find_delivered_dubbed_video(stem: str, defer: bool = False) -> Optional[Path]:
+    """Tìm Dubbed_<stem>.mp4 trong OUTPUT_DIR (D:\\banve) và thư mục giọng nữ (D:\\Vẽ)."""
+    for out_dir in _delivered_output_dirs():
+        cand = out_dir / f"Dubbed_{stem}.mp4"
+        try:
+            if cand.is_file() and _valid_final_video(cand, defer=defer):
+                return cand
+        except OSError:
+            continue
+    return None
 
 # ===== BATCH FOLDER FRAMING STATE & WORKER =====
 batch_framing_state: Dict[str, Any] = {
@@ -737,13 +786,12 @@ def safe_check_job_artifacts(
     except OSError as _phase6_exc:
         logger.debug('Suppressed error in workflow_api.safe_check_job_artifacts (job_dir.is_dir): %s', type(_phase6_exc).__name__, exc_info=False)
 
-    # Kiểm tra thêm trong banve
+    # Kiểm tra thêm trong banve & thư mục giọng nữ (D:\Vẽ)
     try:
-        banve_cand = OUTPUT_DIR / f"Dubbed_{stem}.mp4"
-        if banve_cand.is_file() and _valid_final_video(banve_cand, defer=defer_media):
+        if _find_delivered_dubbed_video(stem, defer=defer_media):
             res["step6"] = True
     except OSError as _phase6_exc:
-        logger.debug('Suppressed error in workflow_api.safe_check_job_artifacts (banve_cand.is_file): %s', type(_phase6_exc).__name__, exc_info=False)
+        logger.debug('Suppressed error in workflow_api.safe_check_job_artifacts (delivered_dubbed): %s', type(_phase6_exc).__name__, exc_info=False)
 
     return res
 
@@ -1200,11 +1248,11 @@ async def api_get_workflow_video_data(stem: str = Query(...)):
                     final_video_path = item
                     final_video_url = stream_file_url(item)
                     break
-        if not final_video_url and OUTPUT_DIR.exists():
-            banve_cand = OUTPUT_DIR / f"Dubbed_{stem}.mp4"
-            if banve_cand.is_file() and _valid_final_video(banve_cand):
-                final_video_path = banve_cand
-                final_video_url = stream_file_url(banve_cand)
+        if not final_video_url:
+            delivered_cand = _find_delivered_dubbed_video(stem)
+            if delivered_cand:
+                final_video_path = delivered_cand
+                final_video_url = stream_file_url(delivered_cand)
     except OSError as _phase6_exc:
         logger.debug('Suppressed error in workflow_api.api_get_workflow_video_data (job_dir.is_dir): %s', type(_phase6_exc).__name__, exc_info=False)
 
@@ -1235,8 +1283,9 @@ async def api_get_workflow_video_data(stem: str = Query(...)):
 
     combined_subs = []
     if trans_subtitles:
+        # Translation timings remain authoritative; source text follows temporal overlap.
+        aligned_orig = align_subtitle_texts(trans_subtitles, orig_subtitles)
         for i, ts in enumerate(trans_subtitles):
-            orig_text = orig_subtitles[i]["text"] if i < len(orig_subtitles) else ""
             combined_subs.append({
                 "index": ts["index"],
                 "start": ts["start"],
@@ -1244,7 +1293,7 @@ async def api_get_workflow_video_data(stem: str = Query(...)):
                 "start_str": ts["start_str"],
                 "end_str": ts["end_str"],
                 "text": ts["text"],
-                "original_text": orig_text
+                "original_text": aligned_orig[i] if i < len(aligned_orig) else ""
             })
     elif orig_subtitles:
         for os_item in orig_subtitles:
@@ -1345,6 +1394,13 @@ def is_safe_stream_path(target_path: Path) -> bool:
         OUTPUT_DIR.resolve(),
         DOWNLOADS_DIR.resolve(),
     ]
+    for out_d in _delivered_output_dirs():
+        try:
+            r_out = out_d.resolve()
+            if r_out not in allowed_roots:
+                allowed_roots.append(r_out)
+        except OSError:
+            pass
     # Bổ sung các thư mục batch framing nếu đang hoạt động
     for folder_key in ("input_folder", "output_folder"):
         fld = batch_framing_state.get(folder_key)
@@ -1764,21 +1820,29 @@ async def api_stop_batch_framing():
 THUMBNAILS_DIR = WORKSPACE / "thumbnails"
 THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
 
-def _find_video_for_stem(stem: str) -> Optional[Path]:
-    """Tìm đường dẫn tệp video cho stem đã chọn."""
+def _find_video_for_stem(stem: str, video_version: Optional[str] = None) -> Optional[Path]:
+    """Chọn đúng nguồn preview khi có phiên bản; giữ thứ tự cũ cho client legacy."""
     stem = safe_stem(stem)
     clean_stem = artifact_stem(stem)
     job_dir = resolve_job_dir(stem)
     cand_phoi = INPUT_DIR / f"{stem}.mp4"
     cand_dl = DOWNLOADS_DIR / f"{stem}.mp4"
-    cand_banve = OUTPUT_DIR / f"Dubbed_{stem}.mp4"
     cand_step1 = job_dir / "step1_extracted.mp4" if job_dir.is_dir() else None
+    if video_version is not None:
+        video_version = safe_version(video_version)
+        if video_version == "raw":
+            return next((p for p in (cand_phoi, cand_dl, cand_step1) if p and p.is_file()), None)
+        cand_final = job_dir / f"final_{stem}.mp4"
+        if cand_final.is_file() and _valid_final_video(cand_final):
+            return cand_final
+        return _find_delivered_dubbed_video(stem)
+    cand_banve = _find_delivered_dubbed_video(stem, defer=True)
     
     for cand in (cand_banve, cand_phoi, cand_dl, cand_step1):
         if cand and cand.is_file() and cand.stat().st_size > 1000:
             return cand
             
-    for d in (DOWNLOADS_DIR, INPUT_DIR, OUTPUT_DIR):
+    for d in (DOWNLOADS_DIR, INPUT_DIR, *_delivered_output_dirs()):
         if d.is_dir():
             for f in d.glob("*"):
                 if f.is_file() and f.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm") and (f.stem == stem or clean_stem in f.stem):
@@ -1791,7 +1855,7 @@ def _ensure_thumbnail_file(stem: str) -> Path:
     clean_stem = artifact_stem(stem)
     thumb_file = THUMBNAILS_DIR / f"{clean_stem}.jpg"
 
-    if thumb_file.is_file() and thumb_file.stat().st_size > 500:
+    if thumb_file.is_file() and thumb_file.stat().st_size > 0:
         return thumb_file
 
     job_dir = resolve_job_dir(stem)
@@ -1829,26 +1893,79 @@ async def api_get_video_thumbnail(stem: str):
     return FileResponse(thumb_file, media_type="image/jpeg")
 
 
-def _capture_thumbnail_sync(stem: str, timestamp_s: float) -> Dict[str, Any]:
+def _thumbnail_timestamp(value: Any) -> float:
+    try:
+        if isinstance(value, bool):
+            raise ValueError("boolean timestamp")
+        timestamp_s = float(value)
+    except (ValueError, TypeError, OverflowError):
+        raise HTTPException(status_code=400, detail="Thời điểm chụp phải là số hữu hạn")
+    if not math.isfinite(timestamp_s):
+        raise HTTPException(status_code=400, detail="Thời điểm chụp phải là số hữu hạn")
+    return max(0.0, timestamp_s)
+
+
+def _clamp_thumbnail_timestamp(video_source: Path, timestamp_s: float) -> float:
+    """Không seek ra ngoài frame cuối, kể cả khi player đang ở đúng cuối video."""
+    try:
+        result = subprocess.run([
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=duration,avg_frame_rate:format=duration",
+            "-of", "json", str(video_source),
+        ], capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            metadata = json.loads(result.stdout)
+            stream = next(iter(metadata.get("streams", [])), {})
+            duration = None
+            for value in (stream.get("duration"), metadata.get("format", {}).get("duration")):
+                try:
+                    candidate = _thumbnail_timestamp(value)
+                    if candidate > 0:
+                        duration = candidate
+                        break
+                except HTTPException:
+                    continue
+            frame_s = 0.04
+            try:
+                numerator, _, denominator = str(stream.get("avg_frame_rate", "25/1")).partition("/")
+                rate = float(numerator) / float(denominator or 1)
+                if math.isfinite(rate) and rate > 0:
+                    frame_s = 1.0 / rate
+            except (ValueError, TypeError, ZeroDivisionError, OverflowError):
+                pass
+            if duration is not None:
+                return min(timestamp_s, max(0.0, duration - frame_s))
+    except (ValueError, TypeError, ZeroDivisionError, OSError, subprocess.SubprocessError, HTTPException):
+        logger.debug("Không đọc được thời lượng thumbnail cho %s", video_source, exc_info=False)
+    return timestamp_s
+
+
+def _capture_thumbnail_sync(stem: str, timestamp_s: float, video_version: Optional[str] = None) -> Dict[str, Any]:
     stem = safe_stem(stem)
+    timestamp_s = _thumbnail_timestamp(timestamp_s)
+    if video_version is not None:
+        video_version = safe_version(video_version)
     clean_stem = artifact_stem(stem)
     thumb_file = THUMBNAILS_DIR / f"{clean_stem}.jpg"
 
-    video_source = _find_video_for_stem(stem)
+    video_source = _find_video_for_stem(stem, video_version)
     if not video_source:
         raise HTTPException(status_code=404, detail="Không tìm thấy tệp video để chụp thumbnail")
+    timestamp_s = _clamp_thumbnail_timestamp(video_source, timestamp_s)
+    staged_thumb = THUMBNAILS_DIR / f".capture_{clean_stem}_{time.time_ns()}.jpg"
 
     try:
         cmd = [
             "ffmpeg", "-y",
-            "-ss", f"{timestamp_s:.3f}",
+            "-ss", f"{timestamp_s:.6f}",
             "-i", str(video_source),
             "-vframes", "1",
             "-q:v", "2",
-            str(thumb_file)
+            str(staged_thumb)
         ]
         res = subprocess.run(cmd, capture_output=True, timeout=12)
-        if res.returncode == 0 and thumb_file.is_file() and thumb_file.stat().st_size > 500:
+        if res.returncode == 0 and staged_thumb.is_file() and staged_thumb.stat().st_size > 0:
+            atomic_replace_file(staged_thumb, thumb_file)
             job_dir = resolve_job_dir(stem)
             if job_dir.is_dir():
                 try:
@@ -1860,29 +1977,24 @@ def _capture_thumbnail_sync(stem: str, timestamp_s: float) -> Dict[str, Any]:
                 "success": True,
                 "message": f"Đã chụp khung hình tại {timestamp_s:.2f}s làm Thumbnail thành công!",
                 "thumbnail_url": f"/api/workflow/thumbnail/{quote(clean_stem, safe='')}?t={time.time_ns()}",
-                "timestamp_s": timestamp_s
+                "timestamp_s": timestamp_s,
+                "video_version": video_version,
             }
         raise RuntimeError(f"FFmpeg capture thất bại: {res.stderr.decode('utf-8', 'ignore')}")
     except Exception as e:
         logger.error(f"Lỗi chụp thumbnail cho {stem}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        staged_thumb.unlink(missing_ok=True)
 
 
 @router.post("/api/workflow/thumbnail/capture")
 async def api_capture_thumbnail(payload: Dict[str, Any] = Body(...)):
     """Chụp khung hình tại giây chỉ định của video làm Thumbnail."""
-    stem = payload.get("stem", "").strip()
-    if not stem:
-        raise HTTPException(status_code=400, detail="Thiếu mã nhận diện video (stem)")
-
-    try:
-        timestamp_s = float(payload.get("timestamp_s", 1.0))
-    except (ValueError, TypeError):
-        timestamp_s = 1.0
-    if timestamp_s < 0:
-        timestamp_s = 0.0
-
-    return await asyncio.to_thread(_capture_thumbnail_sync, stem, timestamp_s)
+    stem = safe_stem(payload.get("stem", ""))
+    timestamp_s = _thumbnail_timestamp(payload.get("timestamp_s", 1.0))
+    video_version = safe_version(payload["video_version"]) if "video_version" in payload else None
+    return await asyncio.to_thread(_capture_thumbnail_sync, stem, timestamp_s, video_version)
 
 
 @router.post("/api/workflow/thumbnail/upload")
@@ -2047,10 +2159,8 @@ def _prepend_thumbnail_sync(stem: str, duration_s: float) -> Dict[str, Any]:
             if item.name == f"final_{stem}.mp4" and _valid_final_video(item):
                 final_video = item
                 break
-    if not final_video and OUTPUT_DIR.exists():
-        cand_banve = OUTPUT_DIR / f"Dubbed_{stem}.mp4"
-        if cand_banve.is_file() and _valid_final_video(cand_banve):
-            final_video = cand_banve
+    if not final_video:
+        final_video = _find_delivered_dubbed_video(stem)
 
     target_video = final_video if final_video else source_video
     if not target_video or not target_video.is_file():
@@ -2118,10 +2228,15 @@ def _timeline_clip_effects(c: Dict[str, Any]) -> Dict[str, Any]:
     """Đọc & kẹp giới hạn thuộc tính clip kiểu CapCut (speed/volume/fade/crop/...)."""
 
     def _num(key: str, default: float, lo: float, hi: float) -> float:
+        raw = c.get(key, default)
+        if raw is None or raw == "":
+            raw = default
         try:
-            v = float(c.get(key, default) or default)
-        except (TypeError, ValueError):
-            v = default
+            v = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Thuộc tính clip {key} không hợp lệ") from exc
+        if not math.isfinite(v):
+            raise ValueError(f"Thuộc tính clip {key} phải là số hữu hạn")
         return max(lo, min(hi, v))
 
     speed = _num("speed", 1.0, _TIMELINE_SPEED_MIN, _TIMELINE_SPEED_MAX)
@@ -2129,15 +2244,19 @@ def _timeline_clip_effects(c: Dict[str, Any]) -> Dict[str, Any]:
     crop_raw = c.get("crop") if isinstance(c.get("crop"), dict) else None
     if crop_raw:
         try:
-            cx = min(0.95, max(0.0, float(crop_raw.get("x", 0.0))))
-            cy = min(0.95, max(0.0, float(crop_raw.get("y", 0.0))))
-            cw = min(1.0, max(0.05, float(crop_raw.get("w", 1.0))))
-            ch = min(1.0, max(0.05, float(crop_raw.get("h", 1.0))))
+            cx, cy = float(crop_raw.get("x", 0.0)), float(crop_raw.get("y", 0.0))
+            cw, ch = float(crop_raw.get("w", 1.0)), float(crop_raw.get("h", 1.0))
+            if not all(math.isfinite(v) for v in (cx, cy, cw, ch)):
+                raise ValueError("Crop clip phải chứa số hữu hạn")
+            cx = min(0.95, max(0.0, cx))
+            cy = min(0.95, max(0.0, cy))
+            cw = min(1.0, max(0.05, cw))
+            ch = min(1.0, max(0.05, ch))
             cw = min(cw, 1.0 - cx)
             ch = min(ch, 1.0 - cy)
             crop = {"x": cx, "y": cy, "w": cw, "h": ch}
-        except Exception:
-            crop = None
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Crop clip không hợp lệ") from exc
     rot = int(_num("rotate", 0, 0, 359))
     rot = rot - (rot % 90)
 
@@ -2146,12 +2265,21 @@ def _timeline_clip_effects(c: Dict[str, Any]) -> Dict[str, Any]:
     fx_raw = c.get("fx") if isinstance(c.get("fx"), dict) else None
     if fx_raw:
         try:
+            fx_values = {
+                "brightness": float(fx_raw.get("brightness", 0.0) or 0.0),
+                "contrast": float(fx_raw.get("contrast", 1.0) or 1.0),
+                "saturation": float(fx_raw.get("saturation", 1.0) or 1.0),
+                "temperature": float(fx_raw.get("temperature", 0.0) or 0.0),
+                "blur": float(fx_raw.get("blur", 0.0) or 0.0),
+            }
+            if not all(math.isfinite(v) for v in fx_values.values()):
+                raise ValueError("Hiệu ứng clip phải chứa số hữu hạn")
             fx = {
-                "brightness": max(-1.0, min(1.0, float(fx_raw.get("brightness", 0.0) or 0.0))),
-                "contrast": max(0.0, min(3.0, float(fx_raw.get("contrast", 1.0) or 1.0))),
-                "saturation": max(0.0, min(3.0, float(fx_raw.get("saturation", 1.0) or 1.0))),
-                "temperature": max(-1.0, min(1.0, float(fx_raw.get("temperature", 0.0) or 0.0))),
-                "blur": max(0.0, min(20.0, float(fx_raw.get("blur", 0.0) or 0.0))),
+                "brightness": max(-1.0, min(1.0, fx_values["brightness"])),
+                "contrast": max(0.0, min(3.0, fx_values["contrast"])),
+                "saturation": max(0.0, min(3.0, fx_values["saturation"])),
+                "temperature": max(-1.0, min(1.0, fx_values["temperature"])),
+                "blur": max(0.0, min(20.0, fx_values["blur"])),
                 "vignette": bool(fx_raw.get("vignette")),
             }
             neutral = (abs(fx["brightness"]) < 1e-3 and abs(fx["contrast"] - 1.0) < 1e-3
@@ -2159,8 +2287,8 @@ def _timeline_clip_effects(c: Dict[str, Any]) -> Dict[str, Any]:
                        and fx["blur"] < 0.5 and not fx["vignette"])
             if neutral:
                 fx = None
-        except Exception:
-            fx = None
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Hiệu ứng clip không hợp lệ") from exc
 
     return {
         "speed": speed,
@@ -2186,6 +2314,8 @@ def _build_timeline_filter_graph(
     src_w: int = 0,
     src_h: int = 0,
     audio_src_idx: int = 0,
+    skip_video: bool = False,
+    tag_prefix: str = "",
 ) -> Dict[str, Any]:
     """
     Sinh filter_complex hoàn chỉnh cho timeline CapCut (P2) — HÀM THUẦN để unit test.
@@ -2210,6 +2340,8 @@ def _build_timeline_filter_graph(
     a_parts: List[str] = []
     seg_starts: List[float] = []
     seg_durs: List[float] = []
+    outv_tag = f"[{tag_prefix}outv]"
+    outa_tag = f"[{tag_prefix}outa]"
 
     tl_cursor = 0.0
     for idx, (c, eff) in enumerate(zip(clips, effects)):
@@ -2225,70 +2357,71 @@ def _build_timeline_filter_graph(
         seg_durs.append(tl_dur)
 
         # ---- VIDEO ----
-        v_tag = f"v{idx}"
-        vchain = [f"trim=start={st:.3f}:end={en:.3f}"]
-        if abs(speed - 1.0) > 1e-6:
-            vchain.append(f"setpts=(PTS-STARTPTS)/{speed:.5f}")
-        else:
-            vchain.append("setpts=PTS-STARTPTS")
-        # Ràng buộc repo: format=yuv420p PHẢI đứng trước crop/transpose (bug NVDEC nv12 xanh nửa phải)
-        vchain.append("format=yuv420p")
-        # P4: filter màu/hiệu ứng per-clip (đặt ngay sau format, trước crop/rotate)
-        if eff["fx"]:
-            fx = eff["fx"]
-            if abs(fx["brightness"]) > 1e-3 or abs(fx["contrast"] - 1.0) > 1e-3 or abs(fx["saturation"] - 1.0) > 1e-3:
+        if not skip_video:
+            v_tag = f"{tag_prefix}v{idx}"
+            vchain = [f"trim=start={st:.3f}:end={en:.3f}"]
+            if abs(speed - 1.0) > 1e-6:
+                vchain.append(f"setpts=(PTS-STARTPTS)/{speed:.5f}")
+            else:
+                vchain.append("setpts=PTS-STARTPTS")
+            # Ràng buộc repo: format=yuv420p PHẢI đứng trước crop/transpose (bug NVDEC nv12 xanh nửa phải)
+            vchain.append("format=yuv420p")
+            # P4: filter màu/hiệu ứng per-clip (đặt ngay sau format, trước crop/rotate)
+            if eff["fx"]:
+                fx = eff["fx"]
+                if abs(fx["brightness"]) > 1e-3 or abs(fx["contrast"] - 1.0) > 1e-3 or abs(fx["saturation"] - 1.0) > 1e-3:
+                    vchain.append(
+                        f"eq=brightness={fx['brightness']:.3f}:contrast={fx['contrast']:.3f}:saturation={fx['saturation']:.3f}"
+                    )
+                if abs(fx["temperature"]) > 1e-3:
+                    t_amt = fx["temperature"] * 0.3
+                    vchain.append(f"colorbalance=rs={t_amt:.3f}:bs={-t_amt:.3f}")
+                if fx["blur"] > 0:
+                    vchain.append(f"boxblur={min(20, max(1, int(round(fx['blur']))))}")
+                if fx["vignette"]:
+                    vchain.append("vignette=PI/5")
+            if eff["crop"]:
+                cr = eff["crop"]
                 vchain.append(
-                    f"eq=brightness={fx['brightness']:.3f}:contrast={fx['contrast']:.3f}:saturation={fx['saturation']:.3f}"
+                    "crop=w='trunc(iw*%.5f/2)*2':h='trunc(ih*%.5f/2)*2':"
+                    "x='trunc(iw*%.5f/2)*2':y='trunc(ih*%.5f/2)*2'"
+                    % (cr["w"], cr["h"], cr["x"], cr["y"])
                 )
-            if abs(fx["temperature"]) > 1e-3:
-                t_amt = fx["temperature"] * 0.3
-                vchain.append(f"colorbalance=rs={t_amt:.3f}:bs={-t_amt:.3f}")
-            if fx["blur"] > 0:
-                vchain.append(f"boxblur={min(20, max(1, int(round(fx['blur']))))}")
-            if fx["vignette"]:
-                vchain.append("vignette=PI/5")
-        if freeze > 0:
-            vchain.append(f"tpad=start_duration={freeze:.3f}:start_mode=add:color=black")
-        if eff["crop"]:
-            cr = eff["crop"]
-            vchain.append(
-                "crop=w='trunc(iw*%.5f/2)*2':h='trunc(ih*%.5f/2)*2':"
-                "x='trunc(iw*%.5f/2)*2':y='trunc(ih*%.5f/2)*2'"
-                % (cr["w"], cr["h"], cr["x"], cr["y"])
-            )
-        if eff["rotate"] == 90:
-            vchain.append("transpose=1")
-        elif eff["rotate"] == 180:
-            vchain.append("transpose=1,transpose=1")
-        elif eff["rotate"] == 270:
-            vchain.append("transpose=2")
-        if eff["flip_h"]:
-            vchain.append("hflip")
-        if eff["flip_v"]:
-            vchain.append("vflip")
-        allow_reverse = eff["reverse"] and src_dur <= _TIMELINE_REVERSE_MAX_SRC_SEC
-        if eff["reverse"] and not allow_reverse:
-            logger.warning(
-                f"Timeline clip #{idx}: reverse bị bỏ qua vì đoạn dài {src_dur:.1f}s "
-                f">(giới hạn {_TIMELINE_REVERSE_MAX_SRC_SEC:.0f}s)"
-            )
-        if allow_reverse:
-            vchain.append("reverse")
-        if eff["fade_in"] > 0:
-            vchain.append(f"fade=t=in:st=0:d={eff['fade_in']:.3f}")
-        if eff["fade_out"] > 0:
-            vchain.append(f"fade=t=out:st={max(0.0, tl_dur - eff['fade_out']):.3f}:d={eff['fade_out']:.3f}")
-        # Sau crop/rotate kích thước thay đổi → ép về đúng kích thước nguồn để concat không lệch
-        needs_refit = bool(eff["crop"]) or eff["rotate"] in (90, 270)
-        if needs_refit and src_w > 0 and src_h > 0:
-            vchain.append(f"scale={src_w}:{src_h}:force_original_aspect_ratio=decrease")
-            vchain.append(f"pad={src_w}:{src_h}:(ow-iw)/2:(oh-ih)/2:color=black")
-        filter_lines.append("[0:v]" + ",".join(vchain) + f"[{v_tag}]")
-        v_parts.append(f"[{v_tag}]")
+            if eff["rotate"] == 90:
+                vchain.append("transpose=1")
+            elif eff["rotate"] == 180:
+                vchain.append("transpose=1,transpose=1")
+            elif eff["rotate"] == 270:
+                vchain.append("transpose=2")
+            if eff["flip_h"]:
+                vchain.append("hflip")
+            if eff["flip_v"]:
+                vchain.append("vflip")
+            allow_reverse = eff["reverse"] and src_dur <= _TIMELINE_REVERSE_MAX_SRC_SEC
+            if eff["reverse"] and not allow_reverse:
+                logger.warning(
+                    f"Timeline clip #{idx}: reverse bị bỏ qua vì đoạn dài {src_dur:.1f}s "
+                    f">(giới hạn {_TIMELINE_REVERSE_MAX_SRC_SEC:.0f}s)"
+                )
+            if allow_reverse:
+                vchain.append("reverse")
+            if freeze > 0:
+                vchain.append(f"tpad=start_duration={freeze:.3f}:start_mode=clone")
+            if eff["fade_in"] > 0:
+                vchain.append(f"fade=t=in:st=0:d={eff['fade_in']:.3f}")
+            if eff["fade_out"] > 0:
+                vchain.append(f"fade=t=out:st={max(0.0, tl_dur - eff['fade_out']):.3f}:d={eff['fade_out']:.3f}")
+            # Sau crop/rotate kích thước thay đổi → ép về đúng kích thước nguồn để concat không lệch
+            needs_refit = bool(eff["crop"]) or eff["rotate"] in (90, 270)
+            if needs_refit and src_w > 0 and src_h > 0:
+                vchain.append(f"scale={src_w}:{src_h}:force_original_aspect_ratio=decrease")
+                vchain.append(f"pad={src_w}:{src_h}:(ow-iw)/2:(oh-ih)/2:color=black")
+            filter_lines.append("[0:v]" + ",".join(vchain) + f"[{v_tag}]")
+            v_parts.append(f"[{v_tag}]")
 
         # ---- AUDIO ----
         if has_audio:
-            a_tag = f"a{idx}"
+            a_tag = f"{tag_prefix}a{idx}"
             achain = [f"atrim=start={st:.3f}:end={en:.3f}"]
             if eff["muted"]:
                 achain.append("volume=0")  # vẫn giữ nhánh audio để concat đều
@@ -2303,11 +2436,11 @@ def _build_timeline_filter_graph(
                     achain.append("asetpts=PTS-STARTPTS")
                 if abs(eff["volume"] - 1.0) > 1e-6:
                     achain.append(f"volume={eff['volume']:.5f}")
-            if freeze > 0:
-                # im lặng đúng khoảng khung hình đóng băng để A/V khớp
-                achain.append(f"adelay={int(round(freeze * 1000))}:all=1")
-            if allow_reverse:
+            if allow_reverse if not skip_video else (eff["reverse"] and src_dur <= _TIMELINE_REVERSE_MAX_SRC_SEC):
                 achain.append("areverse")
+            if freeze > 0:
+                # The silent hold remains at the head even when playback is reversed.
+                achain.append(f"adelay={int(round(freeze * 1000))}:all=1")
             a_dur = src_dur if eff["detach_audio"] else tl_dur
             if eff["fade_in"] > 0:
                 achain.append(f"afade=t=in:st=0:d={eff['fade_in']:.3f}")
@@ -2331,7 +2464,14 @@ def _build_timeline_filter_graph(
         ttype = str(traw.get("type") or "").strip().lower()
         if not ttype or ttype not in XFADE_TRANSITIONS:
             continue
-        tdur = max(0.0, min(1.0, float(traw.get("dur", 0.5) or 0.5)))
+        raw_tdur = traw.get("dur", 0.5)
+        try:
+            tdur = float(0.5 if raw_tdur is None or raw_tdur == "" else raw_tdur)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Thời lượng chuyển cảnh không hợp lệ") from exc
+        if not math.isfinite(tdur):
+            raise ValueError("Thời lượng chuyển cảnh phải là số hữu hạn")
+        tdur = max(0.0, min(1.0, tdur))
         tdur = min(tdur, 0.9 * min(seg_durs[i], seg_durs[i + 1]))
         if tdur < 0.05:
             continue
@@ -2345,67 +2485,73 @@ def _build_timeline_filter_graph(
     any_detach = has_audio and any(e["detach_audio"] for e in effects)
 
     if not trans_list:
-        if has_audio and not any_detach:
+        if has_audio and not any_detach and not skip_video:
             # Mode proven: concat A/V đồng bộ từng cặp (không đổi hành vi cũ khi không có detach)
             concat_in = "".join(v + a for v, a in zip(v_parts, a_parts))
-            filter_lines.append(f"{concat_in}concat=n={n}:v=1:a=1[outv][outa]")
+            filter_lines.append(f"{concat_in}concat=n={n}:v=1:a=1{outv_tag}{outa_tag}")
+            mode = "concat"
+        elif has_audio and not any_detach and skip_video:
+            filter_lines.append("".join(a_parts) + f"concat=n={n}:v=0:a=1{outa_tag}")
             mode = "concat"
         elif has_audio:
             # Mode tách audio: video concat riêng; audio từng clip đặt đúng vị trí timeline rồi trộn
-            filter_lines.append("".join(v_parts) + f"concat=n={n}:v=1:a=0[outv]")
+            if not skip_video:
+                filter_lines.append("".join(v_parts) + f"concat=n={n}:v=1:a=0{outv_tag}")
             for i, (a_tag, tl_start) in enumerate(zip(a_parts, seg_starts)):
-                filter_lines.append(f"{a_tag}adelay={int(round(tl_start * 1000))}:all=1[ad{i}]")
+                filter_lines.append(f"{a_tag}adelay={int(round(tl_start * 1000))}:all=1[{tag_prefix}ad{i}]")
             filter_lines.append(
-                "".join(f"[ad{i}]" for i in range(n)) + f"amix=inputs={n}:normalize=0:duration=longest[mixout]"
+                "".join(f"[{tag_prefix}ad{i}]" for i in range(n)) + f"amix=inputs={n}:normalize=0:duration=longest[{tag_prefix}mixout]"
             )
-            filter_lines.append(f"[mixout]apad=whole_dur={total_dur:.3f}[outa]")
+            filter_lines.append(f"[{tag_prefix}mixout]apad=whole_dur={total_dur:.3f}{outa_tag}")
             mode = "mix"
         else:
-            filter_lines.append("".join(v_parts) + f"concat=n={n}:v=1:a=0[outv]")
+            if not skip_video:
+                filter_lines.append("".join(v_parts) + f"concat=n={n}:v=1:a=0{outv_tag}")
             mode = "concat"
     else:
         # P4: có transition — nối video bằng chuỗi xfade (cặp có trans) / concat (cặp thường);
         # offset của xfade = thời điểm bắt đầu chuyển cảnh trên output
-        acc_v = seg_durs[0]
-        prev_tag = "[v0]"
-        for i in range(n - 1):
-            tr = next((t for t in trans_list if t[0] == i), None)
-            last_join = (i == n - 2)
-            if tr:
-                _i, ttype, tdur = tr
-                offset = max(0.0, acc_v - tdur)
-                out_tag = "[outv]" if last_join else f"[vx{i}]"
-                filter_lines.append(
-                    f"{prev_tag}[v{i + 1}]xfade=transition={ttype}:duration={tdur:.3f}:offset={offset:.3f}{out_tag}"
-                )
-                acc_v = acc_v + seg_durs[i + 1] - tdur
-            else:
-                out_tag = "[outv]" if last_join else f"[vc{i}]"
-                filter_lines.append(f"{prev_tag}[v{i + 1}]concat=n=2:v=1:a=0{out_tag}")
-                acc_v = acc_v + seg_durs[i + 1]
-            prev_tag = out_tag
-        if has_audio and not any_detach:
-            # audio đisong song: acrossfade tại cặp có trans, concat tại cặp thường
-            prev_a = "[a0]"
+        if not skip_video:
+            acc_v = seg_durs[0]
+            prev_tag = f"[{tag_prefix}v0]"
             for i in range(n - 1):
                 tr = next((t for t in trans_list if t[0] == i), None)
                 last_join = (i == n - 2)
                 if tr:
-                    out_tag = "[outa]" if last_join else f"[ax{i}]"
-                    filter_lines.append(f"{prev_a}[a{i + 1}]acrossfade=d={tr[2]:.3f}:c1=tri:c2=tri{out_tag}")
+                    _i, ttype, tdur = tr
+                    offset = max(0.0, acc_v - tdur)
+                    out_tag = outv_tag if last_join else f"[{tag_prefix}vx{i}]"
+                    filter_lines.append(
+                        f"{prev_tag}[{tag_prefix}v{i + 1}]xfade=transition={ttype}:duration={tdur:.3f}:offset={offset:.3f}{out_tag}"
+                    )
+                    acc_v = acc_v + seg_durs[i + 1] - tdur
                 else:
-                    out_tag = "[outa]" if last_join else f"[ac{i}]"
-                    filter_lines.append(f"{prev_a}[a{i + 1}]concat=n=2:v=1:a=0{out_tag}")
+                    out_tag = outv_tag if last_join else f"[{tag_prefix}vc{i}]"
+                    filter_lines.append(f"{prev_tag}[{tag_prefix}v{i + 1}]concat=n=2:v=1:a=0{out_tag}")
+                    acc_v = acc_v + seg_durs[i + 1]
+                prev_tag = out_tag
+        if has_audio and not any_detach:
+            # audio đi song song: acrossfade tại cặp có trans, concat tại cặp thường
+            prev_a = f"[{tag_prefix}a0]"
+            for i in range(n - 1):
+                tr = next((t for t in trans_list if t[0] == i), None)
+                last_join = (i == n - 2)
+                if tr:
+                    out_tag = outa_tag if last_join else f"[{tag_prefix}ax{i}]"
+                    filter_lines.append(f"{prev_a}[{tag_prefix}a{i + 1}]acrossfade=d={tr[2]:.3f}:c1=tri:c2=tri{out_tag}")
+                else:
+                    out_tag = outa_tag if last_join else f"[{tag_prefix}ac{i}]"
+                    filter_lines.append(f"{prev_a}[{tag_prefix}a{i + 1}]concat=n=2:v=0:a=1{out_tag}")
                 prev_a = out_tag
             mode = "concat"
         elif has_audio:
             # mode mix: audio amix theo seg_starts (đã tính transition), video xfade như trên
             for i, (a_tag, tl_start) in enumerate(zip(a_parts, seg_starts)):
-                filter_lines.append(f"{a_tag}adelay={int(round(tl_start * 1000))}:all=1[ad{i}]")
+                filter_lines.append(f"{a_tag}adelay={int(round(tl_start * 1000))}:all=1[{tag_prefix}ad{i}]")
             filter_lines.append(
-                "".join(f"[ad{i}]" for i in range(n)) + f"amix=inputs={n}:normalize=0:duration=longest[mixout]"
+                "".join(f"[{tag_prefix}ad{i}]" for i in range(n)) + f"amix=inputs={n}:normalize=0:duration=longest[{tag_prefix}mixout]"
             )
-            filter_lines.append(f"[mixout]apad=whole_dur={total_dur:.3f}[outa]")
+            filter_lines.append(f"[{tag_prefix}mixout]apad=whole_dur={total_dur:.3f}{outa_tag}")
             mode = "mix"
         else:
             mode = "concat"
@@ -2476,6 +2622,11 @@ def _build_text_ass_clips(
     body_styles: List[str] = []
     body_events: List[str] = []
     for i, c in enumerate(text_clips):
+        if isinstance(c.get("titleFrame"), dict):
+            title_styles, title_events = title_ass_parts(c, i, res_x, res_y)
+            body_styles.extend(title_styles)
+            body_events.extend(title_events)
+            continue
         body_styles.append(_clip_style(i, c))
         at = max(0.0, float(c.get("at", 0.0) or 0.0))
         dur = max(0.1, float(c.get("dur", 3.0) or 3.0))
@@ -2498,7 +2649,27 @@ def _build_text_ass_clips(
             tags.append(f"\\fad({in_ms},{out_ms})")
 
         raw_text = str(c.get("text") or "").replace("{", "(").replace("}", ")").strip()
-        ass_text = raw_text.replace("\r\n", "\n").replace("\n", "\\N") or " "
+        bw_raw = c.get("boxWidthPct")
+        if bw_raw is not None and raw_text:
+            try:
+                bw_pct = max(0.25, min(0.95, float(bw_raw)))
+                style_fs = max(12.0, float((c.get("style") or {}).get("fontSize", 64) or 64))
+                max_chars = max(6, int((res_x * bw_pct) / (style_fs * 0.54)))
+                import textwrap as _tw
+                wrapped_lines: List[str] = []
+                for ln in raw_text.replace("\r\n", "\n").split("\n"):
+                    ln_s = ln.strip()
+                    if not ln_s:
+                        wrapped_lines.append("")
+                    elif len(ln_s) <= max_chars:
+                        wrapped_lines.append(ln_s)
+                    else:
+                        wrapped_lines.extend(_tw.wrap(ln_s, width=max_chars, break_long_words=True) or [ln_s])
+                ass_text = "\\N".join(wrapped_lines) or " "
+            except (TypeError, ValueError):
+                ass_text = raw_text.replace("\r\n", "\n").replace("\n", "\\N") or " "
+        else:
+            ass_text = raw_text.replace("\r\n", "\n").replace("\n", "\\N") or " "
         body_events.append(
             f"Dialogue: 0,{_ass_time(at)},{_ass_time(at + dur)},TC{i},,0,0,0,,"
             f"{{{''.join(tags)}}}{ass_text}"
@@ -2515,48 +2686,27 @@ def _retime_subtitles_to_timeline(
     orig_subs: List[Dict[str, Any]],
     clips: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """
-    Map phụ đề nguồn sang trục timeline đã ghép, tính cả speed/freeze (P2) và
-    transition (P4 — transition rút ngắn output nên vị trí các đoạn sau dời về trái).
-    Trả về danh sách {index, start, end, start_str, end_str, text, original_text}.
-    """
-    updated: List[Dict[str, Any]] = []
-    accum = 0.0
-    new_idx = 1
-    n_clips = len(clips)
-    for idx_c, c in enumerate(clips):
-        c_st = float(c.get("start", 0.0))
-        c_en = float(c.get("end", c_st + 1.0))
-        eff = _timeline_clip_effects(c)
-        clip_tl_dur = max(0.01, (c_en - c_st) / eff["speed"] + eff["freeze"])
-        base_out = accum
+    """Map cues with the same reverse/freeze/transition intervals as source covers."""
+    from studio_timeline_metadata import _map_interval, _timeline_segments
 
-        for idx_s, s in enumerate(trans_subs):
-            s_st = float(s.get("start", 0.0))
-            s_en = float(s.get("end", s_st + 1.0))
-            ov_st = max(s_st, c_st)
-            ov_en = min(s_en, c_en)
-            if ov_en > ov_st + 0.2:
-                rel_st = base_out + eff["freeze"] + (ov_st - c_st) / eff["speed"]
-                rel_en = base_out + eff["freeze"] + (ov_en - c_st) / eff["speed"]
-                txt = (s.get("text") or "").strip()
-                orig_txt = orig_subs[idx_s].get("text", "") if idx_s < len(orig_subs) else ""
+    updated: List[Dict[str, Any]] = []
+    aligned_orig = align_subtitle_texts(trans_subs, orig_subs)
+    for segment in _timeline_segments(clips):
+        for source_index, cue in enumerate(trans_subs):
+            start, end = float(cue.get("start", 0.0)), float(cue.get("end", 0.0))
+            for out_start, out_end in _map_interval(start, end, [segment]):
                 updated.append({
-                    "index": new_idx,
-                    "start": round(rel_st, 3),
-                    "end": round(rel_en, 3),
-                    "start_str": format_srt_timestamp(rel_st),
-                    "end_str": format_srt_timestamp(rel_en),
-                    "text": txt,
-                    "original_text": orig_txt,
+                    "index": 0,
+                    "start": round(out_start, 3),
+                    "end": round(out_end, 3),
+                    "start_str": format_srt_timestamp(out_start),
+                    "end_str": format_srt_timestamp(out_end),
+                    "text": (cue.get("text") or "").strip(),
+                    "original_text": aligned_orig[source_index] if source_index < len(aligned_orig) else "",
                 })
-                new_idx += 1
-        accum += clip_tl_dur
-        traw = c.get("trans") if isinstance(c.get("trans"), dict) else None
-        if idx_c < n_clips - 1 and traw:
-            tdur = max(0.0, min(1.0, float(traw.get("dur", 0.5) or 0.5)))
-            if tdur >= 0.05:
-                accum -= min(tdur, 0.9 * min(clip_tl_dur, 999.0))
+    updated.sort(key=lambda cue: (cue["start"], cue["end"]))
+    for index, cue in enumerate(updated, 1):
+        cue["index"] = index
     return updated
 
 
@@ -2569,11 +2719,22 @@ def _run_ffmpeg_ctl(cmd: List[str], job_ctl: Optional[Dict[str, Any]] = None, ti
     """
     if not job_ctl:
         return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace",
-    )
-    job_ctl["proc"] = proc
+    ctl_lock = job_ctl.setdefault("_lock", threading.RLock())
+    with ctl_lock:
+        if job_ctl.get("cancelled"):
+            return subprocess.CompletedProcess(cmd, 99, "", "")
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        # Publish the process handle while holding the same lock as cancel. This closes
+        # the Popen-to-registration window in which cancellation used to miss FFmpeg.
+        job_ctl["proc"] = proc
+        if job_ctl.get("cancelled"):
+            try:
+                proc.kill()
+            except OSError:
+                pass
     err_tail: List[str] = []
     time_re = re.compile(r"time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
     total = float(job_ctl.get("total_dur") or 0.0)
@@ -2595,9 +2756,19 @@ def _run_ffmpeg_ctl(cmd: List[str], job_ctl: Optional[Dict[str, Any]] = None, ti
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
-        except Exception as _phase6_exc:
-            logger.debug('Suppressed error in workflow_api._run_ffmpeg_ctl (proc.kill): %s', type(_phase6_exc).__name__, exc_info=False)
-    rc = 99 if job_ctl.get("cancelled") else proc.returncode
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            logger.warning("FFmpeg did not exit after timeout kill")
+    finally:
+        # Retain the handle for status/debug inspection; terminal jobs are guarded by
+        # their lifecycle lock so a later cancel will not try to interrupt completed work.
+        with ctl_lock:
+            job_ctl["last_proc"] = proc
+    with ctl_lock:
+        rc = 99 if job_ctl.get("cancelled") else proc.returncode
     return subprocess.CompletedProcess(cmd, rc, "", "".join(err_tail))
 
 
@@ -2613,6 +2784,7 @@ def _apply_timeline_edits_file(
     export_frame: Optional[Dict[str, int]] = None,
     vocal_mode: str = "full",
     tts_mix: bool = False,
+    normalized_clips_out: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
     Cắt, ghép nối và nhân bản các đoạn video theo danh sách clips:
@@ -2628,47 +2800,81 @@ def _apply_timeline_edits_file(
     """
     if not video_path.is_file() or not clips:
         return False
+    # Validate special title fields before probing or rendering; ordinary text keeps
+    # its existing rendering path and font-size semantics.
+    text_clips = [normalize_title_clip(c) if isinstance(c.get("titleFrame"), dict) else c
+                  for c in (text_clips or []) if isinstance(c, dict)]
+
+    # Validate ranges before launching ffprobe/FFmpeg; an empty or malformed clip list
+    # must never be turned into a synthetic 50ms render.
+    _effect_keys = ("at", "speed", "volume", "muted", "keepPitch", "fadeIn", "fadeOut",
+                    "crop", "rotate", "flipH", "flipV", "reverse", "freeze", "detachAudio",
+                    "trans", "fx", "vocal_mode")
+    clip_ranges = []
+    for c in clips:
+        if not isinstance(c, dict) or "start" not in c or "end" not in c:
+            raise ValueError("Clip timeline phải có start/end hợp lệ; chưa render video.")
+        try:
+            start_value = float(c["start"])
+            end_value = float(c["end"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Clip timeline không hợp lệ; chưa render video.") from exc
+        if not math.isfinite(start_value) or not math.isfinite(end_value) or end_value <= start_value:
+            raise ValueError("Clip timeline phải có thời gian hữu hạn và end lớn hơn start.")
+        clip_ranges.append((c, start_value, end_value))
 
     cmd_probe = [
         "ffprobe", "-v", "error",
-        "-show_entries", "stream=codec_type,width,height,r_frame_rate,sample_rate,channel_layout,channels",
+        "-show_entries", "stream=codec_type,width,height,r_frame_rate,sample_rate,channel_layout,channels,duration:format=duration",
         "-of", "json", str(video_path)
     ]
     p_res = subprocess.run(cmd_probe, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    streams = []
+    probe_data = {}
     try:
-        streams = json.loads(p_res.stdout).get("streams", [])
+        probe_data = json.loads(p_res.stdout)
     except Exception as _phase6_exc:
         logger.debug('Suppressed error in workflow_api._apply_timeline_edits_file (optional operation): %s', type(_phase6_exc).__name__, exc_info=False)
-
+    streams = probe_data.get("streams", []) if isinstance(probe_data, dict) else []
     v_stream = next((s for s in streams if s.get("codec_type") == "video"), {})
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     src_w = int(v_stream.get("width") or 0)
     src_h = int(v_stream.get("height") or 0)
-
-    # Lọc danh sách clips hợp lệ (giữ nguyên thuộc tính hiệu ứng P2/P3/P4/P5 client gửi kèm)
-    _effect_keys = ("at", "speed", "volume", "muted", "keepPitch", "fadeIn", "fadeOut",
-                    "crop", "rotate", "flipH", "flipV", "reverse", "freeze", "detachAudio",
-                    "trans", "fx", "vocal_mode")
-    valid_clips = []
-    for c in clips:
+    source_duration = 0.0
+    for raw_duration in ((probe_data.get("format") or {}).get("duration"), v_stream.get("duration")):
         try:
-            start_value = float(c.get("start", 0.0))
-            end_value = float(c.get("end", start_value + 1.0))
-            if not math.isfinite(start_value) or not math.isfinite(end_value):
-                raise ValueError("Non-finite clip time")
-            st = max(0.0, start_value)
-            en = max(st + 0.05, end_value)
-            entry = {"start": st, "end": en}
-            for k in _effect_keys:
-                if k in c:
-                    entry[k] = c[k]
-            valid_clips.append(entry)
-        except (TypeError, ValueError, AttributeError) as exc:
-            raise ValueError("Clip timeline không hợp lệ; chưa render video.") from exc
+            candidate_duration = float(raw_duration)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(candidate_duration) and candidate_duration > 0:
+            source_duration = candidate_duration
+            break
+
+    # Keep clip effects, but clip all source ranges to the actual media bounds.
+    valid_clips = []
+    for c, start_value, end_value in clip_ranges:
+        st = max(0.0, start_value)
+        en = end_value
+        if source_duration > 0:
+            st = min(st, source_duration)
+            en = min(en, source_duration)
+        if en <= st:
+            continue
+        if en - st < 0.05:
+            raise ValueError("Mỗi đoạn clip phải dài ít nhất 0,05 giây sau khi cắt theo nguồn.")
+        entry = {"start": st, "end": en}
+        for k in _effect_keys:
+            if k in c:
+                entry[k] = c[k]
+        # Catch non-finite numeric effect values before they can become invalid filters.
+        effects = _timeline_clip_effects(entry)
+        if effects["reverse"] and en - st > _TIMELINE_REVERSE_MAX_SRC_SEC:
+            raise ValueError(f"Đảo chiều chỉ hỗ trợ đoạn tối đa {_TIMELINE_REVERSE_MAX_SRC_SEC:.0f} giây; hãy tách đoạn trước.")
+        valid_clips.append(entry)
 
     if not valid_clips:
-        return False
+        raise ValueError("Không có đoạn clip nằm trong thời lượng video nguồn.")
+    if normalized_clips_out is not None:
+        normalized_clips_out["clips"] = [dict(clip) for clip in valid_clips]
 
     vocal_mode_norm = str(vocal_mode or "full").strip().lower()
     alt_audio_path = None
@@ -2682,11 +2888,24 @@ def _apply_timeline_edits_file(
 
     manual_tts_wav = (ws_path / "manual_tts_track.wav") if ws_path else None
     has_active_tts_mix = bool(tts_mix and manual_tts_wav and _valid_audio(manual_tts_wav))
+    any_clip_attenuated = any(
+        bool(c.get("muted"))
+        or float(c.get("volume", 1.0) if c.get("volume") is not None else 1.0) < 0.999
+        or str(c.get("vocal_mode") or "").strip().lower() == "mute"
+        for c in valid_clips
+    )
+    extra_audio_inputs: List[str] = []
+    audio_src_idx = 0
+    graph_clips = valid_clips
+    deferred_tts_idx: Optional[int] = None
+
     if has_active_tts_mix and ws_path and manual_tts_wav:
         if vocal_mode_norm == "mute":
             # Tắt tiếng nền gốc, nhưng giữ nguyên 100% giọng lồng AI mới!
             alt_audio_path = manual_tts_wav
             a_stream = a_stream or {"codec_type": "audio"}
+            if any_clip_attenuated:
+                graph_clips = [{**c, "muted": False, "volume": 1.0, "vocal_mode": "full"} for c in valid_clips]
         else:
             bed_src = None
             bed_vol = 1.0
@@ -2703,7 +2922,33 @@ def _apply_timeline_edits_file(
                 bed_src = video_path
                 bed_vol = 0.20
 
-            if bed_src and bed_src.is_file():
+            if any_clip_attenuated:
+                # Có đoạn bị tắt/giảm tiếng (vd: cảnh Hook): tách riêng nhạc nền video (chịu mute/volume của clip)
+                # và track TTS AI (giữ 100% giọng lồng AI mới, không bị mute oan cùng Hook!).
+                if bed_src and bed_src.is_file():
+                    if bed_src != video_path:
+                        extra_audio_inputs.append(str(bed_src))
+                        audio_src_idx = 1
+                    else:
+                        audio_src_idx = 0
+                    deferred_tts_idx = 1 + len(extra_audio_inputs)
+                    extra_audio_inputs.append(str(manual_tts_wav))
+                    graph_clips = [
+                        {
+                            **c,
+                            "volume": round(
+                                max(0.0, float(c.get("volume", 1.0) if c.get("volume") is not None else 1.0)) * bed_vol,
+                                5,
+                            ),
+                        }
+                        for c in valid_clips
+                    ]
+                    a_stream = a_stream or {"codec_type": "audio"}
+                else:
+                    alt_audio_path = manual_tts_wav
+                    graph_clips = [{**c, "muted": False, "volume": 1.0, "vocal_mode": "full"} for c in valid_clips]
+                    a_stream = a_stream or {"codec_type": "audio"}
+            elif bed_src and bed_src.is_file():
                 bed_out = ws_path / "_studio_tts_bed.wav"
                 mix_fc = _build_tts_mix_filter_lines("0:a?", 1, base_volume=bed_vol)
                 cmd_bed = [
@@ -2723,17 +2968,35 @@ def _apply_timeline_edits_file(
                 alt_audio_path = manual_tts_wav
                 a_stream = a_stream or {"codec_type": "audio"}
 
-    extra_audio_inputs: List[str] = [str(alt_audio_path)] if (alt_audio_path and alt_audio_path.is_file()) else []
-    audio_src_idx = 1 if extra_audio_inputs else 0
+    if deferred_tts_idx is None:
+        extra_audio_inputs = [str(alt_audio_path)] if (alt_audio_path and alt_audio_path.is_file()) else []
+        audio_src_idx = 1 if extra_audio_inputs else 0
     audio_offset = len(extra_audio_inputs)
 
     if vocal_mode_norm == "mute" and not has_active_tts_mix:
         for c in valid_clips:
             c["muted"] = True
 
-    graph = _build_timeline_filter_graph(valid_clips, bool(a_stream), src_w, src_h, audio_src_idx=audio_src_idx)
+    graph = _build_timeline_filter_graph(graph_clips, bool(a_stream), src_w, src_h, audio_src_idx=audio_src_idx)
     if not graph or not graph.get("filter_lines"):
         return False
+
+    if deferred_tts_idx is not None and a_stream:
+        tts_clips = [{**c, "muted": False, "volume": 1.0, "vocal_mode": "full", "fadeIn": 0.0, "fadeOut": 0.0} for c in valid_clips]
+        tts_graph = _build_timeline_filter_graph(
+            tts_clips, True, src_w, src_h,
+            audio_src_idx=deferred_tts_idx, skip_video=True, tag_prefix="tts",
+        )
+        if tts_graph and tts_graph.get("filter_lines"):
+            replaced_outa = False
+            for i, ln in enumerate(graph["filter_lines"]):
+                if "[outa]" in ln:
+                    graph["filter_lines"][i] = ln.replace("[outa]", "[bed_only_a]", 1)
+                    replaced_outa = True
+                    break
+            if replaced_outa:
+                graph["filter_lines"].extend(tts_graph["filter_lines"])
+                graph["filter_lines"].append("[bed_only_a][ttsouta]amix=inputs=2:normalize=0:duration=first[outa]")
 
     audio_maps = ["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"] if a_stream else []
     base_dir = Path(workspace_dir) if workspace_dir else out_path.parent
@@ -2799,7 +3062,13 @@ def _apply_timeline_edits_file(
                 dur_tl = max(0.1, float(tc.get("dur", 3.0) or 3.0))
                 at_out = _timeline_to_output_t(valid_clips, graph, at_tl)
                 end_out = _timeline_to_output_t(valid_clips, graph, at_tl + dur_tl)
+                if isinstance(tc.get("titleFrame"), dict) and end_out <= at_out:
+                    continue
                 mapped.append({**tc, "at": at_out, "dur": max(0.1, end_out - at_out)})
+            if normalized_clips_out is not None:
+                # Already mapped into committed file time. Export must NEVER retime
+                # these intervals through the source clip map a second time.
+                normalized_clips_out["title_hidden_intervals"] = title_hidden_intervals(mapped)
             ass_path = base_dir / "text_clips.ass"
             ass_path.write_text(_build_text_ass_clips(mapped, src_w or 1080, src_h or 1920), encoding="utf-8")
             try:
@@ -2904,19 +3173,25 @@ def _apply_timeline_edits_file(
         success = False
 
     if success:
-        # Không unlink bản cũ trước khi rename: nếu rename lỗi (file đang bị player giữ),
-        # bản final cũ vẫn còn nguyên và file _temp_edit_* vẫn giữ để khôi phục.
+        # Publish only by same-directory atomic replacement. Never copy over the existing
+        # final as a fallback: a failed/interrupted copy can destroy the last good export.
+        if job_ctl is not None:
+            ctl_lock = job_ctl.setdefault("_lock", threading.RLock())
+            with ctl_lock:
+                if job_ctl.get("cancelled"):
+                    return False
+                try:
+                    atomic_replace_file(temp_out, out_path)
+                    job_ctl["committed"] = True
+                    return True
+                except Exception as e:
+                    logger.error(f"Atomic replace video thất bại; giữ nguyên bản cũ và file tạm để khôi phục: {e}")
+                    return False
         try:
             atomic_replace_file(temp_out, out_path)
             return True
         except Exception as e:
-            logger.warning(f"Atomic replace video thất bại, thử copy đè: {e}")
-        try:
-            shutil.copy2(temp_out, out_path)
-            temp_out.unlink(missing_ok=True)
-            return True
-        except Exception as e:
-            logger.error(f"Error publishing edited video file: {e}")
+            logger.error(f"Atomic replace video thất bại; giữ nguyên bản cũ và file tạm để khôi phục: {e}")
             return False
     return False
 
@@ -2924,7 +3199,13 @@ def _apply_timeline_edits_file(
 @router.post("/api/workflow/timeline/apply-edits")
 async def api_apply_timeline_edits(payload: Dict[str, Any] = Body(...)):
     """Render đồng bộ (giữ tương thích client cũ; client mới dùng /apply-edits-async P6.3)."""
-    return await asyncio.to_thread(_execute_apply_edits, payload)
+    stem = safe_stem(payload.get("stem"))
+    owner = f"sync:{threading.get_ident()}:{time.time_ns()}"
+    _reserve_timeline_render_stem(stem, owner)
+    try:
+        return await asyncio.to_thread(_execute_apply_edits, payload)
+    finally:
+        _release_timeline_render_stem(stem, owner)
 
 
 def _execute_apply_edits(payload: Dict[str, Any], job_ctl: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -2977,23 +3258,34 @@ def _execute_apply_edits(payload: Dict[str, Any], job_ctl: Optional[Dict[str, An
             if item.name == f"final_{stem}.mp4" and _valid_final_video(item):
                 final_video = item
                 break
+    if not final_video:
+        final_video = _find_delivered_dubbed_video(stem)
 
     target_version = payload.get("target_version", "final")
     input_video = (final_video if (target_version == "final" and final_video) else (source_video or final_video))
     if not input_video or not input_video.is_file():
         raise HTTPException(status_code=404, detail="Không tìm thấy tệp video để chỉnh sửa")
+    render_source_version = "final" if final_video and input_video == final_video else "raw"
 
     job_dir.mkdir(parents=True, exist_ok=True)
     dest_final = job_dir / f"final_{stem}.mp4"
     _prog(10, "Đã tìm thấy video nguồn")
 
     text_clips_in = payload.get("text_clips") if isinstance(payload.get("text_clips"), list) else []
+    try:
+        title_requests = [normalize_title_clip(c) for c in text_clips_in
+                          if isinstance(c, dict) and isinstance(c.get("titleFrame"), dict)]
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if render_source_version == "final" and any(c["titleFrame"]["hideSubtitles"] for c in title_requests):
+        raise HTTPException(status_code=409, detail="Phụ đề đã nướng trong Thành phẩm không thể ẩn theo title. Hãy chọn Video gốc hoặc tắt Ẩn phụ đề của title.")
     overlay_clips_in = payload.get("overlay_clips") if isinstance(payload.get("overlay_clips"), list) else []
     audio_clips_in = payload.get("audio_clips") if isinstance(payload.get("audio_clips"), list) else []
     export_frame_in = payload.get("export_frame") if isinstance(payload.get("export_frame"), dict) else None
     vocal_mode_in = str(payload.get("vocal_mode", "full")).strip().lower()
     tts_mix_in = bool(payload.get("tts_mix", False))
     _prog(20, "Bắt đầu render FFmpeg (GPU)...")
+    normalized_clips_out: Dict[str, Any] = {}
     edit_kwargs: Dict[str, Any] = dict(
         text_clips=text_clips_in,
         overlay_clips=overlay_clips_in,
@@ -3002,17 +3294,40 @@ def _execute_apply_edits(payload: Dict[str, Any], job_ctl: Optional[Dict[str, An
         job_ctl=job_ctl,
         export_frame=export_frame_in,
         vocal_mode=vocal_mode_in,
+        normalized_clips_out=normalized_clips_out,
     )
     if tts_mix_in:
         edit_kwargs["tts_mix"] = True
-    ok = _apply_timeline_edits_file(
-        input_video, clips, dest_final,
-        **edit_kwargs,
-    )
+    try:
+        ok = _apply_timeline_edits_file(
+            input_video, clips, dest_final,
+            **edit_kwargs,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=500, detail="Lỗi khi cắt ghép video bằng FFmpeg")
-    if job_ctl and job_ctl.get("cancelled"):
+    if job_ctl and job_ctl.get("cancelled") and not job_ctl.get("committed"):
         raise HTTPException(status_code=499, detail="Đã huỷ render")
+
+    # This manifest binds ASS/OCR source-time metadata to the exact committed edit.
+    # Store the normalized source ranges emitted by the renderer, not the raw UI list.
+    render_clips = normalized_clips_out.get("clips") or clips
+    try:
+        render_manifest = {
+            "target_version": render_source_version,
+            "clips": render_clips,
+            "title_intervals_timebase": "output",
+            "title_hidden_intervals": normalized_clips_out.get("title_hidden_intervals", []),
+        }
+        atomic_write_text(
+            job_dir / "studio_timeline_render.json",
+            json.dumps(render_manifest, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n",
+        )
+    except Exception as exc:
+        logger.exception("Could not persist Studio timeline render mapping")
+        raise HTTPException(status_code=500, detail="Video đã render nhưng không lưu được mapping phụ đề") from exc
+
     try:
         (job_dir / "proxy_final.mp4").unlink(missing_ok=True)
     except OSError:
@@ -3024,44 +3339,32 @@ def _execute_apply_edits(payload: Dict[str, Any], job_ctl: Optional[Dict[str, An
     updated_subs = []
     trans_srt_file = job_dir / "translated.srt"
     orig_srt_file = job_dir / "original.srt"
-    if trans_srt_file.is_file():
+    if any(path.is_file() or _srt_source_copy(path).is_file() for path in (trans_srt_file, orig_srt_file)):
         try:
-            # Render từ phôi gốc (raw) phải đọc bản SRT chuẩn theo timeline gốc, không đọc bản
-            # đã retime của lần xuất trước — tránh retime chồng retime và làm hỏng bản chuẩn.
-            trans_srt_source = _srt_source_copy(trans_srt_file)
-            orig_srt_source = _srt_source_copy(orig_srt_file)
-            rendering_from_final = bool(final_video and input_video == final_video)
-            if not trans_srt_source.is_file():
-                _snapshot_srt_source(trans_srt_file)
-            if orig_srt_file.is_file() and not orig_srt_source.is_file():
-                _snapshot_srt_source(orig_srt_file)
+            # Raw renders always begin from source-time captions. Final renders
+            # map the active captions and never rewrite the immutable raw copy.
+            rendering_from_final = render_source_version == "final"
+            source_subs = {}
+            available = {}
+            for path in (trans_srt_file, orig_srt_file):
+                source = _srt_source_copy(path)
+                if path.is_file() and not source.is_file():
+                    _snapshot_srt_source(path)
+                read_path = path if rendering_from_final else (source if source.is_file() else path)
+                available[path] = read_path.is_file()
+                source_subs[path] = parse_srt(read_path.read_text(encoding="utf-8", errors="replace")) if read_path.is_file() else []
+                _backup_srt_before_render(path)
 
-            read_trans = trans_srt_source if (not rendering_from_final and trans_srt_source.is_file()) else trans_srt_file
-            read_orig = orig_srt_source if (not rendering_from_final and orig_srt_source.is_file()) else orig_srt_file
-            old_trans_subs = parse_srt(read_trans.read_text(encoding="utf-8", errors="replace"))
-            old_orig_subs = parse_srt(read_orig.read_text(encoding="utf-8", errors="replace")) if read_orig.is_file() else []
-
-            _backup_srt_before_render(trans_srt_file)
-            _backup_srt_before_render(orig_srt_file)
-
-            updated_subs = _retime_subtitles_to_timeline(old_trans_subs, old_orig_subs, clips)
-            new_trans_srt_blocks = []
-            new_orig_srt_blocks = []
-            for u in updated_subs:
-                new_trans_srt_blocks.append(f"{u['index']}\n{u['start_str']} --> {u['end_str']}\n{u['text']}\n")
-                if u["original_text"]:
-                    new_orig_srt_blocks.append(f"{u['index']}\n{u['start_str']} --> {u['end_str']}\n{u['original_text']}\n")
-
-            if new_trans_srt_blocks:
-                atomic_write_text(trans_srt_file, "\n".join(new_trans_srt_blocks))
-                if rendering_from_final:
-                    _sync_srt_source_text(trans_srt_file)
-            if new_orig_srt_blocks and orig_srt_file.is_file():
-                atomic_write_text(orig_srt_file, "\n".join(new_orig_srt_blocks))
-                if rendering_from_final:
-                    _sync_srt_source_text(orig_srt_file)
-        except Exception as e:
-            logger.warning(f"Error re-timing subtitles on timeline edit: {e}")
+            updated_subs = _retime_subtitles_to_timeline(source_subs[trans_srt_file], source_subs[orig_srt_file], render_clips)
+            updated_orig = _retime_subtitles_to_timeline(source_subs[orig_srt_file], [], render_clips)
+            for path, cues in ((trans_srt_file, updated_subs), (orig_srt_file, updated_orig)):
+                if available[path]:
+                    blocks = [f"{cue['index']}\n{cue['start_str']} --> {cue['end_str']}\n{cue['text']}\n" for cue in cues]
+                    # An empty edit must clear old cues as well as return [].
+                    atomic_write_text(path, "\n".join(blocks))
+        except Exception as exc:
+            logger.exception("Could not publish retimed Studio captions")
+            raise HTTPException(status_code=500, detail="Video đã render nhưng không lưu được phụ đề; hãy thử áp dụng lại.") from exc
     _prog(93, "Đang cập nhật thumbnail...")
 
     # Tự động cập nhật thumbnail
@@ -3097,34 +3400,36 @@ def _execute_apply_edits(payload: Dict[str, Any], job_ctl: Optional[Dict[str, An
 # =========================================================================
 
 @router.get("/api/workflow/timeline/project")
-async def api_get_timeline_project(stem: str = Query(...)):
-    """
-    Đọc project JSON đã autosave của một video (P6.1).
-    Trả {exists: False} nếu chưa có hoặc file hỏng — client tự dùng timeline mặc định.
-    """
+async def api_get_timeline_project(
+    stem: str = Query(...),
+    source_version: Optional[str] = Query(default=None),
+):
+    """Đọc project autosave, khôi phục từ backup nếu primary bị hỏng."""
     stem = safe_stem(stem)
     clean_stem = artifact_stem(stem)
-    project_file = resolve_job_dir(stem) / "project.json"
-    if not project_file.is_file():
-        return {"exists": False}
     try:
-        data = json.loads(project_file.read_text(encoding="utf-8"))
-    except Exception:
-        logger.warning(f"project.json của {clean_stem} hỏng JSON — bỏ qua khôi phục")
-        return {"exists": False}
-    if not isinstance(data, dict) or not isinstance(data.get("tracks"), list) or not data["tracks"]:
-        return {"exists": False}
-    return {"exists": True, "project": data, "saved_at": data.get("saved_at")}
+        data = await asyncio.to_thread(load_project, resolve_job_dir(stem), source_version=source_version)
+    except ProjectValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if data is None:
+        logger.warning("project %s (%s) không hợp lệ hoặc chưa có; bỏ qua khôi phục", clean_stem, source_version or "legacy")
+        return {"exists": False, "revision": ""}
+    return {
+        "exists": True,
+        "revision": await asyncio.to_thread(project_revision, data),
+        "project": data,
+        "saved_at": data.get("saved_at"),
+        "source_duration": data.get("source_duration"),
+        **({"source_version": data.get("source_version")} if data.get("source_version") else {}),
+    }
 
 
 @router.post("/api/workflow/timeline/project")
 async def api_save_timeline_project(payload: Dict[str, Any] = Body(...)):
-    """
-    Lưu project JSON timeline cho một video (P6.1 autosave, khôi phục sau crash).
-    Ghi atomic (tmp + replace) để không bao giờ để lại project.json dở dang.
-    """
+    """Validate and atomically save a timeline project with recoverable backup."""
     stem = (payload.get("stem") or "").strip()
     project = payload.get("project")
+    source_version = payload.get("source_version")
     if not stem:
         raise HTTPException(status_code=400, detail="Thiếu mã nhận diện video (stem)")
     if not isinstance(project, dict) or not isinstance(project.get("tracks"), list) or not project["tracks"]:
@@ -3132,14 +3437,34 @@ async def api_save_timeline_project(payload: Dict[str, Any] = Body(...)):
 
     stem = safe_stem(stem)
     job_dir = resolve_job_dir(stem)
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    project = {**project, "stem": stem, "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    target = job_dir / "project.json"
-    tmp = job_dir / "project.json.tmp"
-    tmp.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(target)
-    return {"status": "ok", "saved": True, "path": str(target), "saved_at": project["saved_at"]}
+    try:
+        result = await asyncio.to_thread(
+            save_project,
+            job_dir,
+            project,
+            stem=stem,
+            source_version=source_version,
+            source_duration=payload.get("source_duration"),
+            expected_revision=payload.get("expected_revision"),
+        )
+    except ProjectConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProjectValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        logger.exception("Không thể lưu project %s", stem)
+        raise HTTPException(status_code=500, detail="Không thể lưu project an toàn") from exc
+    response = {
+        "status": "ok",
+        "saved": True,
+        "path": result["path"],
+        "saved_at": result["saved_at"],
+        "revision": result["revision"],
+        "source_duration": result["project"].get("source_duration"),
+    }
+    if result.get("source_version"):
+        response["source_version"] = result["source_version"]
+    return response
 
 
 def _build_waveform_sync(stem: str, version: str, buckets: int) -> Dict[str, Any]:
@@ -3425,38 +3750,97 @@ async def api_get_separate_status(stem: str = Query(...)):
 # =========================================================================
 _TIMELINE_RENDER_JOBS: Dict[str, Dict[str, Any]] = {}
 _TIMELINE_RENDER_LOCK = threading.Lock()
+_TIMELINE_RENDER_ACTIVE_STEMS: Dict[str, str] = {}
 _TIMELINE_RENDER_SEM = threading.Semaphore(1)  # GPU RTX 4050 chỉ render 1 job cùng lúc
+
+
+def _reserve_timeline_render_stem(stem: str, owner: str) -> None:
+    with _TIMELINE_RENDER_LOCK:
+        current = _TIMELINE_RENDER_ACTIVE_STEMS.get(stem)
+        if current is not None:
+            raise HTTPException(status_code=409, detail="Video này đang được render trong Studio.")
+        _TIMELINE_RENDER_ACTIVE_STEMS[stem] = owner
+
+
+def _release_timeline_render_stem(stem: str, owner: str) -> None:
+    with _TIMELINE_RENDER_LOCK:
+        if _TIMELINE_RENDER_ACTIVE_STEMS.get(stem) == owner:
+            _TIMELINE_RENDER_ACTIVE_STEMS.pop(stem, None)
 
 
 def _timeline_render_worker(job_id: str, payload: Dict[str, Any]) -> None:
     job = _TIMELINE_RENDER_JOBS.get(job_id)
     if job is None:
         return
+    job_lock = job.setdefault("_lock", threading.RLock())
+
+    def report_progress(frac: float) -> None:
+        with job_lock:
+            if job.get("status") == "running" and not job.get("cancel_requested"):
+                job.update({
+                    "progress": 20 + int(max(0.0, min(1.0, frac)) * 60),
+                    "stage": "Đang render FFmpeg (GPU)...",
+                })
+
+    def report_stage(pct: int, msg: str) -> None:
+        with job_lock:
+            if job.get("status") == "running" and not job.get("cancel_requested"):
+                job.update({"progress": int(pct), "stage": msg})
+
     job_ctl: Dict[str, Any] = {
         "cancelled": False,
         "proc": None,
         "total_dur": 0.0,
-        "progress": lambda frac: job.update({
-            "progress": 20 + int(max(0.0, min(1.0, frac)) * 60),
-            "stage": "Đang render FFmpeg (GPU)...",
-        }),
-        "stage_cb": lambda pct, msg: job.update({"progress": int(pct), "stage": msg}),
+        "_lock": job_lock,
+        "progress": report_progress,
+        "stage_cb": report_stage,
     }
-    job["job_ctl"] = job_ctl
-    job.update({"status": "running", "progress": 5, "stage": "Chuẩn bị..."})
-    with _TIMELINE_RENDER_SEM:
-        if job_ctl["cancelled"]:
+    with job_lock:
+        # A cancel can arrive after Thread.start but before this worker runs.
+        if job.get("status") != "queued" or job.get("cancel_requested"):
             job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0})
+            job.setdefault("finished_at", time.time())
+            _release_timeline_render_stem(str(job.get("stem") or ""), job_id)
             return
-        try:
-            result = _execute_apply_edits(payload, job_ctl=job_ctl)
-            job.update({"status": "done", "progress": 100, "stage": "Hoàn tất", "result": result})
-        except HTTPException as e:
-            status = "cancelled" if job_ctl.get("cancelled") else "error"
-            job.update({"status": status, "stage": str(e.detail)[:200], "error": str(e.detail)})
-        except Exception as e:
-            logger.exception("Timeline render job lỗi")
-            job.update({"status": "error", "stage": str(e)[:200], "error": str(e)})
+        job["job_ctl"] = job_ctl
+
+    try:
+        with _TIMELINE_RENDER_SEM:
+            with job_lock:
+                if job_ctl["cancelled"] or job.get("cancel_requested") or job.get("status") != "queued":
+                    job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0})
+                    return
+                job.update({"status": "running", "progress": 5, "stage": "Chuẩn bị..."})
+            try:
+                result = _execute_apply_edits(payload, job_ctl=job_ctl)
+                with job_lock:
+                    if job_ctl.get("cancelled") and not job_ctl.get("committed"):
+                        job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0})
+                    else:
+                        job.update({"status": "done", "progress": 100, "stage": "Hoàn tất", "result": result})
+            except HTTPException as e:
+                with job_lock:
+                    cancelled = bool(job_ctl.get("cancelled") and not job_ctl.get("committed"))
+                    job.update({
+                        "status": "cancelled" if cancelled else "error",
+                        "stage": "Đã huỷ" if cancelled else str(e.detail)[:200],
+                        "error": None if cancelled else str(e.detail),
+                    })
+            except Exception as e:
+                with job_lock:
+                    cancelled = bool(job_ctl.get("cancelled") and not job_ctl.get("committed"))
+                    if not cancelled:
+                        logger.exception("Timeline render job lỗi")
+                    job.update({
+                        "status": "cancelled" if cancelled else "error",
+                        "stage": "Đã huỷ" if cancelled else str(e)[:200],
+                        "error": None if cancelled else str(e),
+                    })
+    finally:
+        with job_lock:
+            if job.get("status") in ("done", "error", "cancelled"):
+                job.setdefault("finished_at", time.time())
+        _release_timeline_render_stem(str(job.get("stem") or ""), job_id)
 
 
 @router.post("/api/workflow/timeline/apply-edits-async")
@@ -3468,46 +3852,80 @@ async def api_apply_timeline_edits_async(payload: Dict[str, Any] = Body(...)):
     import uuid as _uuid
 
     job_id = _uuid.uuid4().hex[:12]
-    job: Dict[str, Any] = {"status": "queued", "progress": 0, "stage": "Trong hàng đợi GPU...", "created_at": time.time()}
+    _reserve_timeline_render_stem(stem, job_id)
+    now = time.time()
+    job: Dict[str, Any] = {
+        "status": "queued", "progress": 0, "stage": "Trong hàng đợi GPU...",
+        "created_at": now, "stem": stem, "cancel_requested": False,
+    }
     with _TIMELINE_RENDER_LOCK:
-        # dọn job cũ hơn 30 phút
-        for k in [k for k, v in _TIMELINE_RENDER_JOBS.items() if time.time() - v.get("created_at", 0) > 1800]:
-            _TIMELINE_RENDER_JOBS.pop(k, None)
+        # Remove only expired terminal jobs; never orphan a queued or running worker.
+        for k, value in list(_TIMELINE_RENDER_JOBS.items()):
+            if value.get("status") in ("done", "error", "cancelled") and now - value.get("finished_at", value.get("created_at", now)) > 1800:
+                _TIMELINE_RENDER_JOBS.pop(k, None)
         _TIMELINE_RENDER_JOBS[job_id] = job
-    threading.Thread(target=_timeline_render_worker, args=(job_id, payload), daemon=True).start()
+    try:
+        threading.Thread(target=_timeline_render_worker, args=(job_id, payload), daemon=True).start()
+    except RuntimeError as exc:
+        with _TIMELINE_RENDER_LOCK:
+            _TIMELINE_RENDER_JOBS.pop(job_id, None)
+        _release_timeline_render_stem(stem, job_id)
+        raise HTTPException(status_code=503, detail="Chưa thể khởi chạy tác vụ render. Vui lòng thử lại.") from exc
     return {"status": "ok", "job_id": job_id}
 
 
 @router.get("/api/workflow/timeline/render-status")
 async def api_timeline_render_status(job_id: str = Query(...)):
-    job = _TIMELINE_RENDER_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy job render")
-    return {
-        "status": job.get("status"),
-        "progress": job.get("progress", 0),
-        "stage": job.get("stage", ""),
-        "result": job.get("result"),
-    }
+    with _TIMELINE_RENDER_LOCK:
+        job = _TIMELINE_RENDER_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job render")
+        return {
+            "status": job.get("status"),
+            "progress": job.get("progress", 0),
+            "stage": job.get("stage", ""),
+            "result": job.get("result"),
+        }
 
 
 @router.post("/api/workflow/timeline/render-cancel")
 async def api_timeline_render_cancel(payload: Dict[str, Any] = Body(...)):
-    """P6.3: huỷ job render — kill tiến trình ffmpeg đang chạy."""
+    """P6.3: request cancellation and kill the registered FFmpeg process safely."""
     job_id = str((payload or {}).get("job_id") or "")
     job = _TIMELINE_RENDER_JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy job render")
-    ctl = job.get("job_ctl") or {}
-    ctl["cancelled"] = True
-    proc = ctl.get("proc")
+    job_lock = job.setdefault("_lock", threading.RLock())
+    proc = None
+    release_queued_stem = False
+    with job_lock:
+        status = job.get("status")
+        if status in ("done", "error", "cancelled"):
+            return {"status": "ok", "cancelled": status == "cancelled", "job_status": status}
+        ctl = job.get("job_ctl")
+        if ctl and ctl.get("committed"):
+            return {"status": "ok", "cancelled": False, "job_status": status}
+        job["cancel_requested"] = True
+        if ctl is not None:
+            ctl["cancelled"] = True
+            proc = ctl.get("proc")
+        queued = status == "queued"
+        job.update({
+            "status": "cancelled" if queued else "cancelling",
+            "stage": "Đã huỷ" if queued else "Đang dừng render...",
+            "progress": 0 if queued else job.get("progress", 0),
+        })
+        release_queued_stem = queued
+        if queued:
+            job["finished_at"] = time.time()
+        stem = str(job.get("stem") or "")
     if proc is not None:
         try:
             proc.kill()
-        except Exception as _phase6_exc:
-            logger.debug('Suppressed error in workflow_api.api_timeline_render_cancel (proc.kill): %s', type(_phase6_exc).__name__, exc_info=False)
-    if job.get("status") in ("queued", "running"):
-        job.update({"status": "cancelled", "stage": "Đã huỷ bởi người dùng", "progress": 0})
+        except OSError:
+            logger.debug("Tiến trình render đã dừng", exc_info=False)
+    if release_queued_stem:
+        _release_timeline_render_stem(stem, job_id)
     return {"status": "ok", "cancelled": True}
 
 
@@ -3551,26 +3969,60 @@ async def api_concat_open(payload: Dict[str, Any] = Body(...)):
     return {"status": "ok", "pid": proc.pid, "project_dir": str(job_dir)}
 
 
+def _require_studio_upload_request(request: Request) -> None:
+    """Require the same local token and dashboard marker as other input routes."""
+    headers = request.headers
+    origin = headers.get("origin")
+    if headers.get("X-Dashboard-Input") != "1" or origin not in (None, "http://127.0.0.1:8088", "http://localhost:8088"):
+        raise HTTPException(status_code=403, detail="Yêu cầu không hợp lệ")
+    provided = headers.get("X-Local-Control-Token", "")
+    expected = get_current_control_token()
+    if not expected or not provided or not secrets.compare_digest(str(provided), str(expected)):
+        raise HTTPException(status_code=403, detail="Yêu cầu thiếu hoặc sai X-Local-Control-Token")
+
+
+@router.post("/api/workflow/import")
+async def api_workflow_import(request: Request, file: UploadFile = File(...)):
+    """Stream a browser upload, verify it, normalize it and publish atomically."""
+    _require_studio_upload_request(request)
+    try:
+        result = await import_uploaded_video(file, INPUT_DIR, prefix="studio")
+    except MediaImportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    path = result["path"]
+    return {
+        "status": "ok",
+        "stem": result["stem"],
+        "filename": result["filename"],
+        "size_mb": result["size_mb"],
+        "size_bytes": result["size_bytes"],
+        "duration_s": result.get("duration_s"),
+        "raw_video_url": stream_file_url(path),
+        "video_url": stream_file_url(path),
+    }
+
+
 @router.post("/api/workflow/concat/import")
-async def api_concat_import(stem: str = Form(...), file: UploadFile = File(...)):
+async def api_concat_import(request: Request, stem: str = Form(...), file: UploadFile = File(...)):
     """
     P7: nhập file video xuất từ Concat vào THƯ VIỆN (INPUT_DIR) như một video phôi mới,
     để chạy lại pipeline / chỉnh sửa tiếp trong Studio.
+
+    Uses the same bounded staging and validation as the canonical Studio import.
     """
+    _require_studio_upload_request(request)
     stem_clean = artifact_stem(safe_stem(stem, field="stem"))
-    data = await file.read()
-    if len(data) < 100_000:
-        raise HTTPException(status_code=400, detail="File quá nhỏ — có thể không phải video")
-    if len(data) > 2 * 1024 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File quá lớn (>2GB)")
-    if not (data[:12].find(b"ftyp") >= 4 or data[:4] == b"\x1a\x45\xdf\xa3" or data[:3] == b"ID3" or data[:2] == b"\x00\x00"):
-        logger.warning(f"Concat import: file không nhận diện được header video quen thuộc — vẫn lưu: {file.filename}")
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    out_name = f"concat_{stem_clean[:40]}_{ts}.mp4"
-    INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = INPUT_DIR / out_name
-    out_path.write_bytes(data)
-    return {"status": "ok", "filename": out_name, "size_mb": round(len(data) / 1048576, 2)}
+    try:
+        result = await import_uploaded_video(file, INPUT_DIR, stem_hint=stem_clean, prefix="concat")
+    except MediaImportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {
+        "status": "ok",
+        "stem": result["stem"],
+        "filename": result["filename"],
+        "size_mb": result["size_mb"],
+        "size_bytes": result["size_bytes"],
+    }
 
 
 # =========================================================================
@@ -3588,10 +4040,9 @@ def _resolve_timeline_source_video(stem: str, version: str) -> Optional[Path]:
         cand_final = job_dir / f"final_{stem}.mp4"
         if cand_final.is_file() and _valid_final_video(cand_final):
             return cand_final
-        if OUTPUT_DIR.exists():
-            cand_banve = OUTPUT_DIR / f"Dubbed_{stem}.mp4"
-            if cand_banve.is_file() and _valid_final_video(cand_banve):
-                return cand_banve
+        delivered = _find_delivered_dubbed_video(stem)
+        if delivered:
+            return delivered
     for cand in (INPUT_DIR / f"{stem}.mp4", DOWNLOADS_DIR / f"{stem}.mp4"):
         if cand.is_file():
             return cand
@@ -3848,6 +4299,16 @@ async def api_timeline_detect_silences(payload: Dict[str, Any] = Body(...)):
     return await asyncio.to_thread(_run_silence_detect)
 
 
+@router.get("/static/css/{fname}")
+async def api_static_css(fname: str):
+    if "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(".css"):
+        raise HTTPException(status_code=404, detail="File không hợp lệ")
+    stylesheet = Path(__file__).resolve().parent / "static" / "css" / fname
+    if not stylesheet.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file CSS")
+    return FileResponse(stylesheet, media_type="text/css", headers={"Cache-Control": "no-cache"})
+
+
 @router.get("/static/js/{fname}")
 async def api_static_js(fname: str):
     """P6.4: phục vụ module JS tách từ workflow.html (chỉ .js, chặn traversal)."""
@@ -3949,8 +4410,8 @@ def _manual_resolve_raw_video(stem: str, job_dir: Optional[Path] = None) -> Opti
                 if p.is_file():
                     return p
 
-    # 4. File thành phẩm trong banve
-    for out_d in (OUTPUT_DIR, Path("D:/banve")):
+    # 4. File thành phẩm trong banve & thư mục giọng nữ
+    for out_d in (*_delivered_output_dirs(), Path("D:/banve")):
         if out_d.is_dir():
             for name in (f"Dubbed_{stem}.mp4", f"Dubbed_{clean}.mp4"):
                 p = out_d / name
@@ -4277,7 +4738,8 @@ async def api_manual_generate_tts(payload: Dict[str, Any] = Body(...)):
     if video_path:
         # Thời lượng video để phủ bed audio
         try:
-            probe = subprocess.run(
+            probe = await asyncio.to_thread(
+                subprocess.run,
                 ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(video_path)],
                 capture_output=True, text=True, timeout=30)
             video_dur = float(json.loads(probe.stdout)["format"]["duration"])
@@ -4460,6 +4922,108 @@ async def api_manual_generate_tts(payload: Dict[str, Any] = Body(...)):
     return {"status": "ok", "job_id": job_id}
 
 
+@router.post("/api/workflow/manual/synthesize-cue")
+async def api_manual_synthesize_cue(payload: Dict[str, Any] = Body(...)):
+    """
+    Tổng hợp giọng AI cho ĐÚNG 1 câu (vd: câu Hook mới thêm trên bản Hoàn Tất) — trả về data_url + duration
+    để chèn trực tiếp vào track Nhạc & SFX / Voiceover trên timeline mà không ghi đè giọng lồng phần còn lại.
+    """
+    import base64
+    import hashlib
+    from datetime import timedelta
+
+    stem = safe_stem(payload.get("stem"))
+    _assert_stem_not_in_active_pipeline(stem)
+    text = str(payload.get("text") or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập nội dung chữ cần đọc cho câu/Hook")
+
+    voice_id = str(payload.get("voice_id") or "").strip()
+    try:
+        import voice_selection
+        if voice_id:
+            voice_entry = next((v for v in voice_selection.catalog() if v["id"] == voice_id), None)
+            if not voice_entry:
+                raise HTTPException(status_code=400, detail=f"Giọng '{voice_id}' không có trong catalog")
+        else:
+            voice_entry = voice_selection.selected()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Lỗi đọc catalog giọng: {exc}")
+    if not voice_entry:
+        raise HTTPException(status_code=400, detail="Không xác định được giọng đọc")
+
+    try:
+        target_dur = float(payload.get("target_duration") or 0.0)
+    except (TypeError, ValueError):
+        target_dur = 0.0
+    target_max = target_dur if 0.5 <= target_dur <= 60.0 else None
+
+    job_dir = resolve_job_dir(stem)
+    cue_dir = job_dir / "audio_assets" / "hook_cues"
+    cue_dir.mkdir(parents=True, exist_ok=True)
+
+    from disk_guard import ensure_free_space
+    ensure_free_space(WORKSPACE, purpose="tạo giọng câu Hook trong Studio")
+
+    digest = hashlib.sha1(f"{voice_entry['id']}|{target_max or 0}|{text}".encode("utf-8")).hexdigest()[:12]
+    # Đặt tên theo số index an toàn để generate_single_tts ghi đúng {index}.mp3
+    safe_idx = f"cue_{digest}"
+    out_mp3 = cue_dir / f"{safe_idx}.mp3"
+
+    voice_source = str(voice_entry.get("source") or "capcut")
+    voice_param = str(voice_entry.get("param") or "")
+    provider_label = str(voice_entry.get("label") or voice_source)
+
+    from ai.voice_cloning import generate_single_tts
+    seg = _ManualSegment(
+        index=safe_idx,
+        start_td=timedelta(seconds=0.0),
+        end_td=timedelta(seconds=max(1.5, target_max or 4.0)),
+        content=text,
+    )
+    try:
+        await generate_single_tts(
+            seg,
+            str(cue_dir),
+            voice_source,
+            voice_param,
+            api_key=os.getenv("GEMINI_API_KEY", ""),
+            target_max_duration=target_max,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Tạo giọng câu Hook thất bại: {exc}")
+
+    if not out_mp3.is_file() or out_mp3.stat().st_size < 100:
+        raise HTTPException(status_code=500, detail="API TTS không trả về tệp âm thanh hợp lệ")
+
+    raw_bytes = await asyncio.to_thread(out_mp3.read_bytes)
+    measured_dur = 0.0
+    try:
+        probe = await asyncio.to_thread(
+            subprocess.run,
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(out_mp3)],
+            capture_output=True, text=True, timeout=15,
+        )
+        measured_dur = float(json.loads(probe.stdout)["format"]["duration"])
+    except Exception:
+        measured_dur = max(1.0, min(15.0, len(text.split()) * 0.42))
+
+    data_url = ""
+    if len(raw_bytes) <= 4 * 1024 * 1024:
+        data_url = "data:audio/mpeg;base64," + base64.b64encode(raw_bytes).decode("ascii")
+
+    return {
+        "status": "ok",
+        "audio_url": stream_file_url(out_mp3, cache_bust=True),
+        "data_url": data_url,
+        "duration": round(max(0.2, measured_dur), 3),
+        "voice": provider_label,
+        "text": text,
+    }
+
+
 @router.get("/api/workflow/download-srt")
 async def api_download_srt(stem: str = Query(...), type: str = Query("translated")):
     """
@@ -4527,11 +5091,9 @@ async def api_save_workflow_subtitles(payload: Dict[str, Any] = Body(...)):
 
     trans_srt = job_dir / "translated.srt"
     atomic_write_text(trans_srt, "\n".join(srt_blocks))
-    if srt_blocks:
-        if _payload_video_version(payload, job_dir, stem) == "raw":
-            _snapshot_srt_source(trans_srt)
-        else:
-            _sync_srt_source_text(trans_srt)
+    if _payload_video_version(payload, job_dir, stem) == "raw":
+        # Empty is authoritative too; final edits keep their own source timeline.
+        atomic_write_text(_srt_source_copy(trans_srt), "\n".join(srt_blocks))
     return {"status": "ok", "saved_count": len(subs)}
 
 
@@ -4539,105 +5101,178 @@ async def api_save_workflow_subtitles(payload: Dict[str, Any] = Body(...)):
 # P9.1: EXPORT NỀN — job + tiến độ + huỷ, dùng chung hàng đợi GPU với render
 # =========================================================================
 _EXPORT_JOBS: Dict[str, Dict[str, Any]] = {}
-_EXPORT_JOBS_LOCK = threading.Lock()
+_EXPORT_JOBS_LOCK = threading.RLock()
 _EXPORT_JOB_TTL = 7200
+_EXPORT_ACTIVE_LIMIT = 16
+_EXPORT_TERMINAL = frozenset({"done", "error", "cancelled"})
+
+
+def _normalise_custom_export_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate before enqueueing and freeze the options used by the worker."""
+    try:
+        data = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(status_code=400, detail="Tùy chọn xuất chứa giá trị không hợp lệ") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Tùy chọn xuất không hợp lệ")
+    data["stem"] = safe_stem(data.get("stem"))
+    resolution = str(data.get("resolution", "1080p")).lower()
+    if resolution not in ("720p", "1080p", "2k", "1440p", "4k"):
+        raise HTTPException(status_code=400, detail="Độ phân giải xuất không hợp lệ")
+    try:
+        raw_bitrate = data.get("bitrate_kbps", 8000)
+        bitrate = int(raw_bitrate)
+        if isinstance(raw_bitrate, bool) or float(raw_bitrate) != bitrate:
+            raise ValueError("bitrate must be an integer")
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(status_code=400, detail="Bitrate xuất không hợp lệ") from exc
+    if not 100 <= bitrate <= 100000:
+        raise HTTPException(status_code=400, detail="Bitrate phải trong khoảng 100 - 100.000 kbps")
+    export_format = str(data.get("format", "mp4")).lower()
+    if export_format not in ("mp4", "mov"):
+        raise HTTPException(status_code=400, detail="Định dạng xuất chỉ hỗ trợ MP4 hoặc MOV")
+    data.update({"resolution": resolution, "bitrate_kbps": bitrate, "format": export_format})
+    return data
 
 
 def _export_job_worker(job_id: str, payload: Dict[str, Any]) -> None:
-    job = _EXPORT_JOBS.get(job_id)
-    if job is None:
-        return
-    job_ctl: Dict[str, Any] = {
-        "cancelled": bool(job.get("cancel_requested")),
-        "proc": None,
-        "total_dur": 0.0,
-        "job_id": job_id,
-        "stage_cb": lambda pct, msg: job.update({"progress": int(pct), "stage": msg}),
-        "progress": lambda frac: job.update({
-            "progress": max(job.get("progress", 0), 15 + int(max(0.0, min(1.0, frac)) * 70)),
-        }),
-    }
-    job["job_ctl"] = job_ctl
-    if job_ctl["cancelled"]:
-        job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0})
-        return
-    with _TIMELINE_RENDER_SEM:
-        if job_ctl["cancelled"]:
-            job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0})
+    with _EXPORT_JOBS_LOCK:
+        job = _EXPORT_JOBS.get(job_id)
+        if job is None:
             return
-        job.update({"status": "running", "progress": 3, "stage": "Đang chuẩn bị xuất video..."})
+        job_ctl = job["job_ctl"]
+
+    def stage(pct, message):
+        with _EXPORT_JOBS_LOCK:
+            if job.get("status") == "running" and not job_ctl.get("cancelled"):
+                job.update({"progress": max(job.get("progress", 0), int(pct)), "stage": message})
+
+    def progress(frac):
+        stage(15 + int(max(0.0, min(1.0, frac)) * 70), job.get("stage", "Đang xuất video..."))
+
+    job_ctl.update({"stage_cb": stage, "progress": progress})
+    with _TIMELINE_RENDER_SEM:
+        with _EXPORT_JOBS_LOCK:
+            if job_ctl.get("cancelled") or job.get("cancel_requested"):
+                job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0, "finished_at": time.time()})
+                return
+            job.update({"status": "running", "progress": 3, "stage": "Đang chuẩn bị xuất video..."})
         try:
             result = _execute_custom_export(payload, job_ctl=job_ctl)
-            if job_ctl.get("cancelled"):
-                raise HTTPException(status_code=499, detail="Đã huỷ xuất video")
-            job.update({"status": "done", "progress": 100, "stage": "Hoàn tất", "result": result})
-        except HTTPException as e:
+            with _EXPORT_JOBS_LOCK:
+                if job_ctl.get("cancelled") and not job_ctl.get("published"):
+                    job.update({"status": "cancelled", "stage": "Đã huỷ", "progress": 0})
+                else:
+                    job.update({"status": "done", "progress": 100, "stage": "Hoàn tất", "result": result})
+        except Exception as exc:
             cancelled = bool(job_ctl.get("cancelled"))
-            job.update({
-                "status": "cancelled" if cancelled else "error",
-                "stage": "Đã huỷ" if cancelled else str(e.detail)[:200],
-                "error": str(e.detail),
-            })
-        except Exception as e:
-            logger.exception("Export job lỗi")
-            job.update({"status": "error", "stage": str(e)[:200], "error": str(e)})
+            detail = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+            if not cancelled:
+                logger.exception("Export job lỗi")
+            with _EXPORT_JOBS_LOCK:
+                job.update({"status": "cancelled" if cancelled else "error",
+                            "stage": "Đã huỷ" if cancelled else detail[:200],
+                            "error": None if cancelled else detail})
+        finally:
+            with _EXPORT_JOBS_LOCK:
+                job["finished_at"] = time.time()
+                job_ctl["proc"] = None
 
 
 @router.post("/api/workflow/export-custom")
 async def api_export_custom_video(payload: Dict[str, Any] = Body(...)):
-    """Tạo job xuất video nền; trả job_id để client poll /export-status."""
-    stem = safe_stem(payload.get("stem"))
+    """Validate once, deduplicate repeated clicks, then enqueue a frozen export."""
+    data = _normalise_custom_export_payload(payload)
     import uuid as _uuid
 
+    signature = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    now = time.time()
     job_id = _uuid.uuid4().hex[:12]
     job: Dict[str, Any] = {
-        "status": "queued",
-        "progress": 0,
-        "stage": "Trong hàng đợi GPU...",
-        "created_at": time.time(),
-        "cancel_requested": False,
+        "stem": data["stem"], "signature": signature,
+        "status": "queued", "progress": 0, "stage": "Trong hàng đợi xuất video...",
+        "created_at": now, "cancel_requested": False,
+        "job_ctl": {"cancelled": False, "proc": None, "total_dur": 0.0, "job_id": job_id, "_lock": _EXPORT_JOBS_LOCK},
     }
     with _EXPORT_JOBS_LOCK:
-        for k in [k for k, v in _EXPORT_JOBS.items() if time.time() - v.get("created_at", 0) > _EXPORT_JOB_TTL]:
-            _EXPORT_JOBS.pop(k, None)
+        expired = [key for key, value in _EXPORT_JOBS.items()
+                   if value.get("status") in _EXPORT_TERMINAL
+                   and now - value.get("finished_at", value.get("created_at", now)) > _EXPORT_JOB_TTL]
+        for key in expired:
+            _EXPORT_JOBS.pop(key, None)
+        active = [(key, value) for key, value in _EXPORT_JOBS.items() if value.get("status") not in _EXPORT_TERMINAL]
+        for existing_id, existing in active:
+            if existing.get("stem") == data["stem"]:
+                if existing.get("signature") == signature and not existing.get("cancel_requested"):
+                    return {"status": "ok", "job_id": existing_id, "queued": existing.get("status") == "queued", "reused": True}
+                raise HTTPException(status_code=409, detail="Video này đang được xuất. Chờ tác vụ hoàn tất hoặc hủy trước khi xuất với tùy chọn khác.")
+        if len(active) >= _EXPORT_ACTIVE_LIMIT:
+            raise HTTPException(status_code=429, detail="Hàng đợi xuất đang đầy. Vui lòng chờ một tác vụ hoàn tất.")
         _EXPORT_JOBS[job_id] = job
-    threading.Thread(target=_export_job_worker, args=(job_id, payload), daemon=True).start()
+    try:
+        threading.Thread(target=_export_job_worker, args=(job_id, data), daemon=True).start()
+    except RuntimeError as exc:
+        with _EXPORT_JOBS_LOCK:
+            _EXPORT_JOBS.pop(job_id, None)
+        raise HTTPException(status_code=503, detail="Chưa thể khởi chạy tác vụ xuất. Vui lòng thử lại.") from exc
     return {"status": "ok", "job_id": job_id, "queued": True}
 
 
 @router.get("/api/workflow/export-status")
 async def api_export_status(job_id: str = Query(...)):
-    job = _EXPORT_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy job xuất video")
-    return {
-        "status": job.get("status"),
-        "progress": job.get("progress", 0),
-        "stage": job.get("stage", ""),
-        "result": job.get("result"),
-        "error": job.get("error"),
-    }
+    with _EXPORT_JOBS_LOCK:
+        job = _EXPORT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job xuất video")
+        return {key: job.get(key, default) for key, default in
+                (("status", None), ("progress", 0), ("stage", ""), ("result", None), ("error", None))}
 
 
 @router.post("/api/workflow/export-cancel")
 async def api_export_cancel(payload: Dict[str, Any] = Body(...)):
-    """Huỷ job xuất video — kill tiến trình ffmpeg đang chạy."""
+    """Cancel queued/running work while preserving already published exports."""
     job_id = str((payload or {}).get("job_id") or "")
-    job = _EXPORT_JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Không tìm thấy job xuất video")
-    job["cancel_requested"] = True
-    ctl = job.get("job_ctl") or {}
-    ctl["cancelled"] = True
-    proc = ctl.get("proc")
+    with _EXPORT_JOBS_LOCK:
+        job = _EXPORT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job xuất video")
+        ctl = job.get("job_ctl")
+        if job.get("status") in _EXPORT_TERMINAL or (ctl and ctl.get("published")):
+            return {"status": "ok", "cancelled": job.get("status") == "cancelled", "job_status": job.get("status")}
+        job["cancel_requested"] = True
+        if ctl is None:
+            ctl = {"proc": None}
+            job["job_ctl"] = ctl
+        ctl["cancelled"] = True
+        proc = ctl.get("proc")
+        queued = job.get("status") == "queued"
+        job.update({"status": "cancelled" if queued else "cancelling",
+                    "stage": "Đã huỷ" if queued else "Đang dừng xuất video..."})
+        if queued:
+            job["finished_at"] = time.time()
     if proc is not None:
         try:
             proc.kill()
-        except Exception as _phase6_exc:
-            logger.debug('Suppressed error in workflow_api.api_export_cancel (proc.kill): %s', type(_phase6_exc).__name__, exc_info=False)
-    if job.get("status") in ("queued", "running"):
-        job.update({"status": "cancelled", "stage": "Đã huỷ bởi người dùng", "progress": 0})
+        except OSError:
+            logger.debug("Tiến trình xuất đã dừng", exc_info=False)
     return {"status": "ok", "cancelled": True}
+
+
+def _custom_export_dimensions(resolution: str, aspect: str, source: Path) -> Tuple[int, int]:
+    short_side = {"720p": 720, "1080p": 1080, "2k": 1440, "1440p": 1440, "4k": 2160}[resolution]
+    ratios = {"9:16": (9, 16), "16:9": (16, 9), "1:1": (1, 1), "4:5": (4, 5)}
+    if aspect == "original":
+        cap = cv2.VideoCapture(str(source))
+        try:
+            width, height = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+        finally:
+            cap.release()
+        if not all(math.isfinite(value) and value > 0 for value in (width, height)):
+            raise HTTPException(status_code=400, detail="Chưa đọc được tỷ lệ video gốc. Hãy chọn một tỷ lệ khung hình để xuất.")
+    else:
+        width, height = ratios.get(aspect, ratios["9:16"])
+    scale = short_side / min(width, height)
+    return max(2, int(round(width * scale / 2)) * 2), max(2, int(round(height * scale / 2)) * 2)
 
 
 def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -4647,24 +5282,15 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
     """
     _check_export_cancelled(job_ctl)
     _export_stage(job_ctl, 4, "Đang kiểm tra nguồn video...")
-    stem = safe_stem(payload.get("stem"))
+    payload = _normalise_custom_export_payload(payload)
+    stem = payload["stem"]
     _assert_stem_not_in_active_pipeline(stem)
-
-    resolution = str(payload.get("resolution", "1080p")).lower()
-    if resolution not in ("720p", "1080p", "2k", "1440p", "4k"):
-        raise HTTPException(status_code=400, detail="Độ phân giải xuất không hợp lệ")
-    try:
-        bitrate_kbps = int(payload.get("bitrate_kbps", 8000))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Bitrate xuất không hợp lệ")
-    if not 100 <= bitrate_kbps <= 100000:
-        raise HTTPException(status_code=400, detail="Bitrate phải trong khoảng 100 - 100.000 kbps")
+    resolution = payload["resolution"]
+    bitrate_kbps = payload["bitrate_kbps"]
+    export_format = payload["format"]
     fps = str(payload.get("fps", "30")).lower()
     if fps not in ("24", "30", "60", "original"):
         fps = "original"
-    export_format = str(payload.get("format", "mp4")).lower()
-    if export_format not in ("mp4", "mov"):
-        raise HTTPException(status_code=400, detail="Định dạng xuất chỉ hỗ trợ MP4 hoặc MOV")
     export_srt = bool(payload.get("export_srt", True))
     srt_type = str(payload.get("srt_type", "translated")).lower()
     if srt_type not in ("translated", "vietnamese", "chinese", "original", "bilingual"):
@@ -4696,14 +5322,22 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
             if item.name == f"final_{stem}.mp4" and _valid_final_video(item):
                 final_video = item
                 break
-    if not final_video and OUTPUT_DIR.exists():
-        cand_banve = OUTPUT_DIR / f"Dubbed_{stem}.mp4"
-        if cand_banve.is_file() and _valid_final_video(cand_banve):
-            final_video = cand_banve
+    if not final_video:
+        final_video = _find_delivered_dubbed_video(stem)
 
+    timeline_applied = payload.get("timeline_applied") is True
+    timeline_source_version = safe_version(payload.get("timeline_source_version", "raw")) if timeline_applied else None
+    if timeline_applied:
+        if not final_video:
+            raise HTTPException(status_code=409, detail="Chưa có bản cắt ghép để xuất. Vui lòng áp dụng timeline rồi thử lại.")
+        # The timeline render already contains its cuts, effects, music and voice.
+        source_video = final_video
+        payload = {**payload, "tts_mix": False, "vocal_mode": "full"}
     if not source_video and not final_video:
         raise HTTPException(status_code=404, detail="Không tìm thấy tệp video nguồn")
     localized_export = str(cfg.get("sub_cover_style", "solid_box")).lower() == "localized_blur"
+    if localized_export and timeline_applied and timeline_source_version == "final":
+        raise HTTPException(status_code=409, detail="Làm mờ phụ đề cần dựng timeline từ Video gốc. Hãy chọn Video gốc để giữ đúng các đoạn cắt.")
     if localized_export and not source_video:
         raise HTTPException(status_code=409, detail="Đổi sang làm mờ cần video nguồn; không thể bỏ hộp trắng đã nướng trong thành phẩm")
 
@@ -4713,15 +5347,7 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
 
     # Xác định kích thước đích (tw, th)
     aspect = str(cfg.get("aspect_ratio", "9:16")).lower()
-    res_table = {
-        "720p": {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (720, 720), "original": (720, 1280)},
-        "1080p": {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080), "original": (1080, 1920)},
-        "2k": {"9:16": (1440, 2560), "16:9": (2560, 1440), "1:1": (1440, 1440), "original": (1440, 2560)},
-        "1440p": {"9:16": (1440, 2560), "16:9": (2560, 1440), "1:1": (1440, 1440), "original": (1440, 2560)},
-        "4k": {"9:16": (2160, 3840), "16:9": (3840, 2160), "1:1": (2160, 2160), "original": (2160, 3840)}
-    }
-    ratio_key = aspect if aspect in ("9:16", "16:9", "1:1") else "9:16"
-    tw, th = res_table.get(resolution, res_table["1080p"]).get(ratio_key, (1080, 1920))
+    tw, th = _custom_export_dimensions(resolution, aspect, source_video or final_video)
 
     # Tên file xuất
     clean_stem = artifact_stem(stem, 40)
@@ -4729,8 +5355,14 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
     out_path = out_dir / out_filename
     temp_out = out_dir / f".{out_path.stem}.{os.getpid()}.{time.time_ns()}{out_path.suffix}"
 
-    # Chuẩn bị file phụ đề nếu có
-    srt_file = job_dir / "translated.srt" if (job_dir / "translated.srt").is_file() else None
+    # Freeze captions once: edits during encoding belong to the next export.
+    caption_snapshot = {}
+    caption_mtimes = {}
+    for caption_name in ("original.srt", "translated.srt"):
+        caption_path = job_dir / caption_name
+        caption_snapshot[caption_name] = caption_path.read_text(encoding="utf-8", errors="replace") if caption_path.is_file() else None
+        caption_mtimes[caption_name] = caption_path.stat().st_mtime if caption_path.is_file() else 0.0
+    srt_file = job_dir / "translated.srt" if caption_snapshot["translated.srt"] is not None else None
 
     # Thiết lập bộ lọc FFmpeg
     extra_inputs = []
@@ -4776,20 +5408,78 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
         else:
             audio_input_path = audio_source
 
+    if timeline_applied:
+        audio_input_path = final_video
     v_input_path = source_video if source_video else final_video
     flip_str = "hflip," if mirror else ""
 
     srt_filter = ""
-    custom_ass = build_custom_ass_file(job_dir, cfg, tw, th) if job_dir.is_dir() else None
+    title_hidden = []
+    if timeline_applied:
+        title_map_path = job_dir / "studio_timeline_render.json"
+        if title_map_path.is_file():
+            try:
+                title_map = json.loads(title_map_path.read_text(encoding="utf-8"))
+                if title_map.get("title_hidden_intervals"):
+                    if title_map.get("title_intervals_timebase") != "output":
+                        raise ValueError("Title intervals must already be in output time")
+                    title_hidden = normalize_intervals(title_map["title_hidden_intervals"])
+            except (OSError, ValueError, TypeError) as exc:
+                raise HTTPException(status_code=409, detail="Chưa đọc được thời gian ẩn phụ đề title. Hãy áp dụng lại timeline.") from exc
+    if title_hidden and timeline_source_version == "final":
+        raise HTTPException(status_code=409, detail="Phụ đề đã nướng trong Thành phẩm không thể ẩn theo title. Hãy chọn Video gốc hoặc tắt Ẩn phụ đề của title.")
+    ass_cfg = {**cfg, "_studio_translated_srt_snapshot": caption_snapshot["translated.srt"]}
+    custom_ass = build_custom_ass_file(job_dir, ass_cfg, tw, th) if job_dir.is_dir() else None
+    if custom_ass and custom_ass.is_file() and timeline_applied and timeline_source_version == "raw":
+        # TextStyle has already been rebuilt from the retimed SRT. Source OCR
+        # cover events and embedded blur boxes still need the actual clip map.
+        from studio_timeline_metadata import retime_ass_dialogues
+        try:
+            ass_content = custom_ass.read_text(encoding="utf-8-sig")
+            source_cover = any(line.startswith("Dialogue:") and ",BgStyle," in line
+                               for line in ass_content.splitlines())
+            if source_cover or "; ToolV1BlurData: " in ass_content:
+                render_map = json.loads((job_dir / "studio_timeline_render.json").read_text(encoding="utf-8"))
+                if render_map.get("target_version") not in {"raw", "input"}:
+                    raise ValueError("Timeline map does not describe the raw source")
+                mapped_clips = render_map.get("clips")
+                if isinstance(mapped_clips, list) and any(
+                    clip.get("crop") or clip.get("rotate") or clip.get("flipH") or clip.get("flipV")
+                    for clip in mapped_clips if isinstance(clip, dict)
+                ):
+                    raise HTTPException(status_code=409, detail="Vùng che phụ đề chưa hỗ trợ crop/lật/xoay riêng từng đoạn. Hãy đặt lại các biến đổi này hoặc tắt vùng che rồi xuất lại.")
+                ass_content = retime_ass_dialogues(ass_content, mapped_clips, style_filter={"BgStyle"})
+                custom_ass = job_dir / "timeline_export_styled.ass"
+                atomic_write_text(custom_ass, ass_content, encoding="utf-8")
+        except (OSError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=409, detail="Chưa ánh xạ được vùng che phụ đề theo timeline. Hãy áp dụng lại cắt ghép từ Video gốc rồi xuất.") from exc
     if custom_ass and custom_ass.is_file():
+        if title_hidden:
+            # Captions are now in file time. Hide text AND cover/blur only during
+            # titles, leaving the complete immutable SRT snapshot for sidecars.
+            custom_content = hide_ass_captions(custom_ass.read_text(encoding="utf-8-sig"), title_hidden)
+            custom_ass = job_dir / "title_export_styled.ass"
+            atomic_write_text(custom_ass, custom_content, encoding="utf-8")
         clean_ass = str(custom_ass).replace("\\", "/").replace(":", "\\:")
         srt_filter = f",ass='{clean_ass}'"
-    elif srt_file:
+    elif srt_file and caption_snapshot["translated.srt"]:
+        srt_file = job_dir / "studio_export_caption_snapshot.srt"
+        burn_caption_text = caption_snapshot["translated.srt"]
+        if title_hidden:
+            burn_cues = hide_srt_captions(parse_srt(burn_caption_text), title_hidden)
+            burn_caption_text = "\n\n".join(
+                f"{index}\n{format_srt_timestamp(cue['start'])} --> {format_srt_timestamp(cue['end'])}\n{cue['text']}"
+                for index, cue in enumerate(burn_cues, 1)
+            ) + "\n"
+        atomic_write_text(srt_file, burn_caption_text)
         clean_srt = str(srt_file).replace("\\", "/").replace(":", "\\:")
         style_str = build_ass_force_style(cfg, default_font_size=18)
-        srt_filter = f",subtitles='{clean_srt}':force_style='{style_str}'"
+        if burn_caption_text.strip():
+            srt_filter = f",subtitles='{clean_srt}':force_style='{style_str}'"
 
     # Kiểm tra bất đối xứng thời lượng video vs audio (ngăn ngừa đơ hình ở cuối)
+    if timeline_applied and timeline_source_version == "final":
+        srt_filter = ""  # Subtitles were already burned into the final source clips.
     stream_durs = probe_stream_durations(str(v_input_path))
     v_dur = stream_durs.get("video")
     a_dur = stream_durs.get("audio") or stream_durs.get("format")
@@ -4815,11 +5505,11 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
         srt_edited_after_final = False
         if srt_file and final_video and source_video:
             try:
-                srt_edited_after_final = srt_file.stat().st_mtime > final_video.stat().st_mtime + 0.5
+                srt_edited_after_final = caption_mtimes["translated.srt"] > final_video.stat().st_mtime + 0.5
             except OSError:
                 srt_edited_after_final = False
 
-        if final_video and not mirror and not localized_export and not ((tts_mix_active or srt_edited_after_final) and source_video):
+        if final_video and not mirror and not localized_export and not ((tts_mix_active or srt_edited_after_final) and source_video) and (not timeline_applied or timeline_source_version == "final"):
             fc = f"[0:v]{crop_prefix}scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2,setsar=1[outv]"
             v_input_path = final_video
         else:
@@ -4944,6 +5634,7 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
             raise HTTPException(status_code=500, detail="Không thể xuất video bằng FFmpeg")
 
         # Gắn Thumbnail vào đầu video nếu người dùng yêu cầu
+        thumbnail_offset_s = 0.0
         prepend_thumb = bool(payload.get("prepend_thumbnail", False))
         if prepend_thumb:
             clean_stem = artifact_stem(stem)
@@ -4953,17 +5644,19 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
             if thumb_f.is_file():
                 try:
                     _export_stage(job_ctl, 86, "Đang ghép thumbnail vào đầu video...")
-                    _prepend_thumbnail_file(
-                        temp_out, thumb_f,
-                        float(payload.get("thumbnail_duration_s", 0.8)),
-                        job_ctl=job_ctl,
-                    )
+                    intro_duration = max(0.2, min(5.0, float(payload.get("thumbnail_duration_s", 0.8))))
+                    if _prepend_thumbnail_file(temp_out, thumb_f, intro_duration, job_ctl=job_ctl):
+                        thumbnail_offset_s = intro_duration
                 except Exception as e_prep:
                     logger.warning(f"Không thể ghép thumbnail vào video xuất {out_path}: {e_prep}")
                 _check_export_cancelled(job_ctl)
 
         _export_stage(job_ctl, 96, "Đang hoàn tất file xuất...")
-        atomic_replace_file(temp_out, out_path)
+        with _EXPORT_JOBS_LOCK:
+            _check_export_cancelled(job_ctl)
+            atomic_replace_file(temp_out, out_path)
+            if job_ctl is not None:
+                job_ctl["published"] = True
     except BaseException:
         try:
             if temp_out.is_file():
@@ -4979,20 +5672,27 @@ def _execute_custom_export(payload: Dict[str, Any], job_ctl: Optional[Dict[str, 
     exported_srt_path = ""
     if export_srt:
         srt_target = out_dir / f"{out_path.stem}.srt"
-        orig_srt_f = job_dir / "original.srt"
-        trans_srt_f = job_dir / "translated.srt"
+        orig_text = caption_snapshot["original.srt"]
+        trans_text = caption_snapshot["translated.srt"]
+        sidecar_text = None
+        if srt_type == "chinese" and orig_text is not None:
+            sidecar_text = orig_text
+        elif srt_type == "bilingual" and (trans_text is not None or orig_text is not None):
+            sidecar_text = _compose_bilingual_srt(parse_srt(orig_text or ""), parse_srt(trans_text or ""))
+        elif trans_text is not None:
+            sidecar_text = trans_text
+        if sidecar_text is not None:
+            atomic_write_text(srt_target, sidecar_text, encoding="utf-8-sig")
+            exported_srt_path = str(srt_target)
 
-        if srt_type == "chinese" and orig_srt_f.is_file():
-            atomic_write_text(srt_target, orig_srt_f.read_text(encoding="utf-8", errors="replace"), encoding="utf-8-sig")
-            exported_srt_path = str(srt_target)
-        elif srt_type == "bilingual" and (trans_srt_f.is_file() or orig_srt_f.is_file()):
-            orig_s = parse_srt(orig_srt_f.read_text(encoding="utf-8", errors="replace")) if orig_srt_f.is_file() else []
-            trans_s = parse_srt(trans_srt_f.read_text(encoding="utf-8", errors="replace")) if trans_srt_f.is_file() else []
-            atomic_write_text(srt_target, _compose_bilingual_srt(orig_s, trans_s), encoding="utf-8-sig")
-            exported_srt_path = str(srt_target)
-        elif trans_srt_f.is_file():
-            atomic_write_text(srt_target, trans_srt_f.read_text(encoding="utf-8", errors="replace"), encoding="utf-8-sig")
-            exported_srt_path = str(srt_target)
+    if exported_srt_path and thumbnail_offset_s > 0:
+        shifted = parse_srt(srt_target.read_text(encoding="utf-8-sig"))
+        shifted_srt = "\n\n".join(
+            f"{index}\n{format_srt_timestamp(row['start'] + thumbnail_offset_s)} --> "
+            f"{format_srt_timestamp(row['end'] + thumbnail_offset_s)}\n{row['text']}"
+            for index, row in enumerate(shifted, 1)
+        )
+        atomic_write_text(srt_target, shifted_srt + ("\n" if shifted_srt else ""), encoding="utf-8-sig")
 
     size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
     return {

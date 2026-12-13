@@ -396,7 +396,9 @@ class RenderTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 1, "", error)
         self.assertFalse(renderer(fail)(self.video, self.subs, self.audio, self.output))
         self.assertEqual(len(self.commands), 1)
-        self.assertEqual(Path(str(self.output) + ".render-p4-error.log").read_text(), error)
+        command = self.commands[0]
+        preset = command[command.index("-preset") + 1]
+        self.assertEqual(Path(str(self.output) + f".render-{preset}-error.log").read_text(), error)
 
     def test_nvenc_option_fallback_remains_on_gpu(self):
         def run(command, **kwargs):
@@ -416,9 +418,11 @@ class RenderTests(unittest.TestCase):
     def test_render_timeout_never_falls_back_cpu(self):
         def timeout(command, **kwargs):
             self.commands.append(command)
-            raise subprocess.TimeoutExpired(command, 1)
-        self.assertFalse(renderer(timeout)(self.video, self.subs, self.audio, self.output, timeout_seconds=1))
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        # Allow setup to finish on a busy machine; the runner simulates the timeout.
+        self.assertFalse(renderer(timeout)(self.video, self.subs, self.audio, self.output, timeout_seconds=60))
         self.assertEqual(len(self.commands), 1)
+        self.assertIn("h264_nvenc", self.commands[0])
 
     def test_stop_does_not_spawn_ffmpeg(self):
         with patch.dict(sys.modules, {"shared_state": types.SimpleNamespace(stop_requested=True)}):

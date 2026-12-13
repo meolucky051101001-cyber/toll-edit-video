@@ -40,6 +40,9 @@ _MAX_CUES = 4000
 _DEFAULT_DUCK_DB = -14.0
 _DEFAULT_DUB_DB = 1.0
 _FALLBACK_MAIN_Y = 0.88
+_AUDIO_FILTER_MODES = {"auto", "roformer", "demucs", "mute", "duck", "bypass"}
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
+_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _DEFAULT_SUBEXTRACT_JOBS = Path(
     r"C:\Users\admin\Documents\Qoder\2026-10-29\6b462a65\data\jobs"
 )
@@ -252,6 +255,83 @@ def _probe_video(path: Path) -> tuple[int, int, float]:
         return 0, 0, 0.0
 
 
+def _status_path(stem: str) -> Optional[Path]:
+    if not stem or not _HANDOFF_STEM.fullmatch(stem):
+        return None
+    try:
+        workspace = getattr(_wf(), "WORKSPACE", None)
+    except Exception:
+        workspace = None
+    if not workspace:
+        return None
+    return Path(workspace) / stem / "handoff_status.json"
+
+
+def _serializable_job(job_id: str, job: Dict[str, Any]) -> Dict[str, Any]:
+    out = {"job_id": job_id}
+    for key, val in job.items():
+        if key == "proc":
+            continue
+        out[key] = val
+    return out
+
+
+def _persist_job_snapshot(job_id: str, job: Dict[str, Any]) -> None:
+    stem = str(job.get("stem") or "")
+    target = _status_path(stem)
+    if target is None:
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(_serializable_job(job_id, job), ensure_ascii=False, indent=2)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        pass
+
+
+def _load_persisted_job(job_id: str) -> Optional[Dict[str, Any]]:
+    try:
+        workspace = getattr(_wf(), "WORKSPACE", None)
+    except Exception:
+        workspace = None
+    if not workspace:
+        return None
+    root = Path(workspace)
+    if not root.is_dir():
+        return None
+    for status_file in root.glob("subextract_*/handoff_status.json"):
+        try:
+            data = json.loads(status_file.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("job_id") != job_id:
+            continue
+        if data.get("status") in _ACTIVE:
+            data["status"] = "error"
+            data["stage"] = "Tool V1 đã khởi động lại trong lúc xử lý"
+            data["error"] = (
+                "Tool V1 đã khởi động lại trong lúc xử lý job này. "
+                "Vui lòng bấm Render lại từ SubExtract."
+            )
+            data["finished_at"] = data.get("finished_at") or time.time()
+            try:
+                tmp = status_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, status_file)
+            except Exception:
+                pass
+        return data
+    return None
+
+
+def _is_cancel_requested(job_id: str) -> bool:
+    with _JOBS_LOCK:
+        job = _HANDOFF_JOBS.get(job_id)
+        return bool(job and job.get("cancel_requested"))
+
+
 def _register_locked(job_id: str, stem: str) -> Dict[str, Any]:
     now = time.time()
     for stale, record in list(_HANDOFF_JOBS.items()):
@@ -260,6 +340,7 @@ def _register_locked(job_id: str, stem: str) -> Dict[str, Any]:
     job = {"status": "queued", "progress": 0, "stage": "Trong hàng chờ…", "stem": stem,
            "created_at": now, "cancel_requested": False, "proc": None}
     _HANDOFF_JOBS[job_id] = job
+    _persist_job_snapshot(job_id, job)
     return job
 
 
@@ -269,12 +350,16 @@ def _register(job_id: str, stem: str) -> Dict[str, Any]:
 
 
 def _update(job_id: str, **fields) -> None:
+    snapshot = None
     with _JOBS_LOCK:
         job = _HANDOFF_JOBS.get(job_id)
         if job:
             if fields.get("status") in {"done", "error", "cancelled"}:
                 fields["finished_at"] = time.time()
             job.update(fields)
+            snapshot = _serializable_job(job_id, job)
+    if snapshot is not None:
+        _persist_job_snapshot(job_id, snapshot)
 
 
 def _stage(job_id: str, pct: int, message: str) -> None:
@@ -535,14 +620,147 @@ def _render_worker(job_id: str, stem: str, payload: Dict[str, Any]) -> None:
         _update(job_id, status="error", stage=str(exc)[:200], error=str(exc))
 
 
+def _load_audio_settings() -> Dict[str, Any]:
+    defaults: Dict[str, Any] = {
+        "bgm_volume_db": -2.0,
+        "dubbing_volume_db": _DEFAULT_DUB_DB,
+        "separation_mode": "roformer",
+        "ducking_mode": "soft",
+        "script_mode": "default",
+    }
+    try:
+        from audio_settings import get_audio_settings
+        cfg = get_audio_settings()
+        if isinstance(cfg, dict):
+            defaults.update(cfg)
+    except Exception:
+        pass
+    return defaults
+
+
+def _has_audio_stream(video_path: Path) -> bool:
+    try:
+        kw: Dict[str, Any] = {}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            **kw,
+        )
+        if res.returncode == 0:
+            return bool(res.stdout.strip())
+    except Exception:
+        pass
+    return True
+
+
+def _synthesize_silent_wav(target: Path, duration: float, job_id: str) -> None:
+    dur = max(0.5, float(duration or 0.5))
+    _run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-t",
+            f"{dur:.3f}",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            str(target),
+        ],
+        timeout=120,
+        job_id=job_id,
+    )
+
+
+def _resolve_audio_filter_mode(payload: Dict[str, Any], audio_cfg: Dict[str, Any]) -> str:
+    raw = str(payload.get("audio_filter_mode") or "auto").strip().lower()
+    if raw not in _AUDIO_FILTER_MODES:
+        raw = "auto"
+    if raw == "auto":
+        sep = str(audio_cfg.get("separation_mode") or "roformer").strip().lower()
+        return "demucs" if sep == "demucs" else "roformer"
+    return raw
+
+
+def _contains_cjk_text(text: str) -> bool:
+    return bool(_CJK_CHAR_RE.search(text or ""))
+
+
+def _run_vocal_separation(wav: Path, sep_dir: Path, *, sep_mode: str, job_id: str) -> tuple[str, str]:
+    from video_utils import separate_vocals_demucs
+    from v1_gpu_gatekeeper import gpu_gatekeeper
+    with gpu_gatekeeper(
+        stage_name="vocal_separation",
+        check_stop=lambda: _is_cancel_requested(job_id),
+    ):
+        return separate_vocals_demucs(str(wav), str(sep_dir), separation_mode=sep_mode)
+
+
+def _check_residual_speech(audio_path: Path) -> bool:
+    try:
+        from ai.v1_vad_gate import analyze_speech_presence_vad
+        vad_res = analyze_speech_presence_vad(str(audio_path))
+        return bool(getattr(vad_res, "has_speech", False))
+    except Exception:
+        return False
+
+
+def _delivered_filename(stem: str, meta: Dict[str, Any], payload: Dict[str, Any]) -> str:
+    raw = str(
+        payload.get("source_filename")
+        or meta.get("source_filename")
+        or meta.get("title")
+        or ""
+    ).strip()
+    source_stem = Path(raw).stem if raw else ""
+    safe_stem = _INVALID_FILENAME_RE.sub("_", source_stem).strip(" ._")
+    safe_stem = re.sub(r"\s+", " ", safe_stem).strip()[:80].strip(" ._")
+    if safe_stem:
+        short = stem.removeprefix("subextract_")[:8]
+        return f"Dubbed_{safe_stem}_{short}.mp4"
+    return f"Dubbed_{stem}.mp4"
+
+
 def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    from batch_control import stop_check
+    token = stop_check.set(lambda: _is_cancel_requested(job_id))
+    try:
+        return _execute_render_inner(job_id, stem, payload)
+    finally:
+        stop_check.reset(token)
+
+
+def _execute_render_inner(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     started = time.time()
     import asyncio
+    import inspect
     import srt
     from ass_utils import generate_ass_file, sync_and_clamp_subtitles
     from video_utils import mix_audio_pydub, process_video
     from pipeline_v2.atomic_io import atomic_copy_file, atomic_write_text
-    from ai.voice_cloning import generate_dubbing_audio
+    from ai.v1_voice_isolated import generate_dubbing_audio_isolated
+    from v1_gpu_gatekeeper import gpu_gatekeeper
 
     from subtitle_blur import freeze_subtitle_settings
     import canvas_settings
@@ -561,19 +779,68 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
 
     _check_cancel(job_id)
 
-    duck_db = _num(payload.get("original_volume_db"), _DEFAULT_DUCK_DB)
-    dub_db = _num(payload.get("dubbing_volume_db"), _DEFAULT_DUB_DB)
+    audio_cfg = _load_audio_settings()
+    explicit_duck_provided = payload.get("original_volume_db") is not None
+    dub_db = _num(
+        payload.get("dubbing_volume_db"),
+        _num(audio_cfg.get("dubbing_volume_db"), _DEFAULT_DUB_DB),
+    )
     main_y = _num(meta.get("main_y_pct"), _FALLBACK_MAIN_Y)
     width = int(_num(meta.get("width"))) or 1080
     height = int(_num(meta.get("height"))) or 1920
     duration = _num(meta.get("duration"))
-
-    _stage(job_id, 8, "Tách âm thanh gốc để giữ làm nền...")
-    wav = job_dir / "original.wav"
-    _run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vn", "-ac", "2", "-ar", "44100", str(wav)],
-         timeout=900, job_id=job_id)
     if duration <= 0:
         duration = _probe_video(video)[2]
+
+    _stage(job_id, 6, "Tách âm thanh gốc để lọc giọng nói...")
+    wav = job_dir / "original.wav"
+    has_audio = _has_audio_stream(video)
+    if has_audio:
+        _run(["ffmpeg", "-y", "-v", "error", "-i", str(video), "-vn", "-ac", "2", "-ar", "44100", str(wav)],
+             timeout=900, job_id=job_id)
+    else:
+        _synthesize_silent_wav(wav, duration, job_id)
+
+    _check_cancel(job_id)
+    background_audio = wav
+    separation_applied = False
+    residual_speech_detected = False
+    effective_filter_mode = _resolve_audio_filter_mode(payload, audio_cfg)
+
+    if not has_audio or effective_filter_mode == "mute":
+        _stage(
+            job_id,
+            10,
+            "Đang tắt âm thanh gốc (chỉ giữ giọng lồng tiếng)..." if has_audio else "Video không có âm thanh gốc, tạo nền im lặng...",
+        )
+        muted_wav = job_dir / "bgm_muted.wav"
+        _synthesize_silent_wav(muted_wav, duration, job_id)
+        background_audio = muted_wav
+        separation_applied = True
+        duck_db = _num(payload.get("original_volume_db"), -60.0) if explicit_duck_provided else -60.0
+    elif effective_filter_mode in ("duck", "bypass"):
+        duck_db = _num(payload.get("original_volume_db"), _DEFAULT_DUCK_DB)
+    else:
+        _stage(job_id, 10, f"Đang tách bỏ giọng nói gốc bằng AI ({effective_filter_mode.upper()})...")
+        sep_dir = job_dir / "separated_audio"
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        _vocals_path, no_vocals_path = _run_vocal_separation(
+            wav, sep_dir, sep_mode=effective_filter_mode, job_id=job_id
+        )
+        if no_vocals_path and Path(no_vocals_path).is_file():
+            background_audio = Path(no_vocals_path)
+            separation_applied = True
+            residual_speech_detected = _check_residual_speech(background_audio)
+            default_bgm_db = _num(audio_cfg.get("bgm_volume_db"), -2.0)
+            if residual_speech_detected:
+                default_bgm_db = min(default_bgm_db, -12.0)
+            duck_db = (
+                _num(payload.get("original_volume_db"), default_bgm_db)
+                if explicit_duck_provided
+                else default_bgm_db
+            )
+        else:
+            duck_db = _num(payload.get("original_volume_db"), _DEFAULT_DUCK_DB)
 
     segments = []
     voiced = []
@@ -596,15 +863,40 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
     failed_indices: List[int] = []
     dubbing: List[Dict[str, Any]] = []
     if voiced:
-        _stage(job_id, 12, f"Đang tạo giọng đọc Việt cho {len(voiced)} câu bằng {voice_label}...")
+        voiced_tts = [s for s in voiced if not _contains_cjk_text(getattr(s, "content", ""))]
+        if not voiced_tts:
+            raise RuntimeError(
+                "Phụ đề vẫn còn chữ Trung/CJK chưa được dịch — không thể tạo giọng đọc tiếng Việt."
+            )
+        _stage(job_id, 22, f"Đang tạo giọng đọc Việt cho {len(voiced_tts)} câu bằng {voice_label}...")
         dubbing_dir = job_dir / "dubbing"
         dubbing_dir.mkdir(parents=True, exist_ok=True)
-        for stale in dubbing_dir.glob("*.mp3"):
-            stale.unlink(missing_ok=True)
-        dubbing = asyncio.run(generate_dubbing_audio(
-            voiced, str(dubbing_dir), voice_source=voice_source, voice_param=voice_param,
-            api_key=os.getenv("GEMINI_API_KEY", ""), video_duration=duration or None,
-        ))
+        for pattern in ("*.mp3", "*.wav", "*.cache.json"):
+            for stale in dubbing_dir.glob(pattern):
+                stale.unlink(missing_ok=True)
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        tts_kwargs = dict(
+            voice_source=voice_source,
+            voice_param=voice_param,
+            api_key=gemini_key,
+            video_duration=duration or None,
+            gemini_api_key=gemini_key or None,
+            tts_workers=audio_cfg.get("tts_workers"),
+            max_natural_speed=audio_cfg.get("max_natural_speed"),
+            script_mode=str(audio_cfg.get("script_mode") or "default"),
+        )
+        def _invoke_tts():
+            coro_or_val = generate_dubbing_audio_isolated(voiced_tts, str(dubbing_dir), **tts_kwargs)
+            return asyncio.run(coro_or_val) if inspect.isawaitable(coro_or_val) else coro_or_val
+
+        if voice_source in ("vieneu", "vie-tts"):
+            with gpu_gatekeeper(
+                stage_name="ai_tts",
+                check_stop=lambda: _is_cancel_requested(job_id),
+            ):
+                dubbing = _invoke_tts()
+        else:
+            dubbing = _invoke_tts()
         failed_indices = [int(d["index"]) for d in dubbing if d and d.get("error")]
         if not [d for d in dubbing if d and not d.get("error")]:
             raise RuntimeError("Không tạo được file giọng đọc nào — kiểm tra API TTS hoặc giọng đã chọn.")
@@ -614,7 +906,7 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
     _check_cancel(job_id)
     _stage(job_id, 70, "Căn giờ phụ đề theo độ dài giọng đọc...")
     if voiced:
-        sync_and_clamp_subtitles(voiced, dubbing)
+        sync_and_clamp_subtitles(voiced_tts, dubbing)
 
     _stage(job_id, 76, "Dựng phụ đề Việt và vùng xử lý chữ gốc...")
     ass_path = job_dir / "final.ass"
@@ -630,10 +922,22 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
     if not ass_path.is_file() or ass_path.stat().st_size < 64:
         raise RuntimeError("Không tạo được final.ass.")
 
-    _stage(job_id, 80, f"Hòa âm: nền gốc {duck_db}dB + giọng Việt {dub_db}dB...")
+    ducking_mode = str(audio_cfg.get("ducking_mode") or "soft").strip().lower() or "soft"
+    _stage(
+        job_id,
+        80,
+        f"Hòa âm ({'đã tách giọng' if separation_applied else 'nền gốc'} {duck_db:.1f}dB + giọng Việt {dub_db:.1f}dB)...",
+    )
     mixed = job_dir / "mixed.wav"
-    mix_audio_pydub(str(wav), dubbing, str(mixed), original_volume_db=duck_db,
-                    dubbing_volume_db=dub_db, ducking_mode="soft", explicit=True)
+    mix_audio_pydub(
+        str(background_audio),
+        dubbing,
+        str(mixed),
+        original_volume_db=duck_db,
+        dubbing_volume_db=dub_db,
+        ducking_mode=ducking_mode,
+        explicit=True,
+    )
     if not mixed.is_file():
         raise RuntimeError("Hòa âm thất bại, không có mixed.wav.")
 
@@ -641,10 +945,20 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
     _stage(job_id, 86, "Render video bằng NVENC (che phụ đề gốc + burn phụ đề Việt)...")
     final_video = job_dir / f"final_{stem}.mp4"
     staged_render = job_dir / f"final_{stem}.handoff.mp4"
-    rendered = process_video(str(video), str(ass_path), str(mixed), str(staged_render),
-                             main_y_pct=main_y, delogo=False,
-                             subtitle_cover_style=subtitle_settings["sub_cover_style"],
-                             subtitle_blur_settings=subtitle_settings)
+    with gpu_gatekeeper(
+        stage_name="video_rendering",
+        check_stop=lambda: _is_cancel_requested(job_id),
+    ):
+        rendered = process_video(
+            str(video),
+            str(ass_path),
+            str(mixed),
+            str(staged_render),
+            main_y_pct=main_y,
+            delogo=False,
+            subtitle_cover_style=subtitle_settings["sub_cover_style"],
+            subtitle_blur_settings=subtitle_settings,
+        )
     _check_cancel(job_id)
     if not rendered or not staged_render.is_file() or staged_render.stat().st_size < 10240:
         raise RuntimeError("Render NVENC thất bại hoặc file xuất bị lỗi.")
@@ -652,7 +966,7 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
     staged_render.unlink(missing_ok=True)
 
     _stage(job_id, 96, "Đóng gói ra thư mục video hoàn thành...")
-    delivered = wf.OUTPUT_DIR / f"Dubbed_{stem}.mp4"
+    delivered = wf.OUTPUT_DIR / _delivered_filename(stem, meta, payload)
     try:
         atomic_copy_file(final_video, delivered)
     except OSError as exc:
@@ -660,8 +974,14 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
 
     atomic_write_text(job_dir / "handoff_result.json", json.dumps({
         "finished_at": _now_iso(), "job_id": job_id, "delivered": str(delivered),
+        "output_name": delivered.name,
         "final_video": str(final_video), "voice": voice_label,
         "cues": len(segments), "voiced": len(voiced), "failed_cues": failed_indices,
+        "audio_filter_mode": effective_filter_mode,
+        "separation_applied": separation_applied,
+        "bgm_volume_db": round(duck_db, 2),
+        "dubbing_volume_db": round(dub_db, 2),
+        "residual_speech_detected": residual_speech_detected,
         "subtitle_settings": subtitle_settings,
         "seconds": round(time.time() - started, 1),
     }, ensure_ascii=False, indent=2))
@@ -671,6 +991,7 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
         "stem": stem,
         "final_video": str(final_video),
         "delivered": str(delivered),
+        "output_name": delivered.name,
         "job_dir": str(job_dir),
         "ass": str(ass_path),
         "mixed_audio": str(mixed),
@@ -678,6 +999,11 @@ def _execute_render(job_id: str, stem: str, payload: Dict[str, Any]) -> Dict[str
         "cue_count": len(segments),
         "voiced_count": len(voiced),
         "failed_cues": failed_indices,
+        "audio_filter_mode": effective_filter_mode,
+        "separation_applied": separation_applied,
+        "bgm_volume_db": round(duck_db, 2),
+        "dubbing_volume_db": round(dub_db, 2),
+        "residual_speech_detected": residual_speech_detected,
         "seconds": round(time.time() - started, 1),
     }
 
@@ -721,7 +1047,10 @@ async def api_handoff_status(job_id: str = Query(...)):
                     snapshot["queue_position"] = position
                     break
     if not snapshot:
-        raise HTTPException(status_code=404, detail="Không tìm thấy job handoff")
+        persisted = _load_persisted_job(job_id)
+        if not persisted:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job handoff")
+        snapshot = dict(persisted)
     snapshot.pop("proc", None)
     snapshot.pop("created_at", None)
     snapshot["ok"] = True
@@ -731,10 +1060,14 @@ async def api_handoff_status(job_id: str = Query(...)):
 @router.post("/api/handoff/cancel")
 async def api_handoff_cancel(payload: Dict[str, Any] = Body(...)):
     job_id = str((payload or {}).get("job_id") or "")
+    persisted_snapshot = None
     with _JOBS_LOCK:
         job = _HANDOFF_JOBS.get(job_id)
         if not job:
-            raise HTTPException(status_code=404, detail="Không tìm thấy job handoff")
+            persisted = _load_persisted_job(job_id)
+            if not persisted:
+                raise HTTPException(status_code=404, detail="Không tìm thấy job handoff")
+            return {"status": persisted.get("status", "error"), "job_id": job_id}
         if job["status"] not in _ACTIVE:
             return {"status": job["status"], "job_id": job_id}
         job["cancel_requested"] = True
@@ -744,9 +1077,16 @@ async def api_handoff_cancel(payload: Dict[str, Any] = Body(...)):
                     _RENDER_QUEUE.remove(item)
                     break
             job.update(status="cancelled", stage="Đã rút khỏi hàng chờ.", finished_at=time.time())
-            return {"status": "cancelled", "job_id": job_id}
-        job["status"] = "cancelling"
-        process = job.get("proc")
+            persisted_snapshot = _serializable_job(job_id, job)
+            process = None
+        else:
+            job["status"] = "cancelling"
+            persisted_snapshot = _serializable_job(job_id, job)
+            process = job.get("proc")
+    if persisted_snapshot is not None:
+        _persist_job_snapshot(job_id, persisted_snapshot)
+    if persisted_snapshot and persisted_snapshot.get("status") == "cancelled":
+        return {"status": "cancelled", "job_id": job_id}
     if process is not None:
         try:
             process.kill()
@@ -776,6 +1116,7 @@ async def api_handoff_info():
         "allowed_source_dirs": [str(p) for p in _allowed_roots()],
         "voice": {"source": voice_source, "param": voice_param, "label": voice_label},
         "voices": voices,
+        "audio_settings": _load_audio_settings(),
         "defaults": {"original_volume_db": _DEFAULT_DUCK_DB, "dubbing_volume_db": _DEFAULT_DUB_DB},
         "version": _VERSION,
         "render_queue": "fifo",

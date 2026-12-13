@@ -474,6 +474,109 @@ class TestStudioTtsAndExportNoDoubleVoice(unittest.TestCase):
                 self.assertEqual(st_partial["result"]["partial_cue"], 2)
                 self.assertIn("2.mp3", st_partial["result"]["cue_audio_url"])
 
+    def test_apply_timeline_edits_preserves_tts_when_hook_clip_is_muted(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "workspace"
+            inp = root / "phoi"
+            dl = root / "downloads"
+            th = root / "thumbs"
+            for d in (ws, inp, dl, th):
+                d.mkdir()
+
+            stem = "vid_hook_muted_tts"
+            raw_v = inp / f"{stem}.mp4"
+            raw_v.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"v" * 4096)
+
+            job = ws / stem
+            job.mkdir()
+            inst_wav = _write_valid_wav(job / "bs_roformer" / "original_(Instrumental)_roformer.wav")
+            tts_wav = _write_valid_wav(job / "manual_tts_track.wav")
+
+            probe_json = json.dumps({"streams": [
+                {"codec_type": "video", "width": 1080, "height": 1920},
+                {"codec_type": "audio", "sample_rate": "44100", "channels": 2, "channel_layout": "stereo"},
+            ]})
+
+            captured_cmds = []
+
+            def fake_subproc_run(cmd, **kw):
+                if cmd and cmd[0] == "ffprobe":
+                    return subprocess.CompletedProcess(cmd, 0, probe_json, "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def fake_ffmpeg_ctl(cmd, job_ctl, timeout=600):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"e" * 4096)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(wf, "WORKSPACE", ws), \
+                 patch.object(wf, "INPUT_DIR", inp), \
+                 patch.object(wf, "DOWNLOADS_DIR", dl), \
+                 patch.object(wf, "THUMBNAILS_DIR", th), \
+                 patch.object(wf, "_valid_final_video", return_value=True), \
+                 patch.object(wf.subprocess, "run", side_effect=fake_subproc_run), \
+                 patch.object(wf, "_run_ffmpeg_ctl", side_effect=fake_ffmpeg_ctl):
+                out = wf._execute_apply_edits({
+                    "stem": stem,
+                    "clips": [
+                        {"start": 3.0, "end": 5.0, "at": 0.0, "muted": True},
+                        {"start": 0.0, "end": 3.0, "at": 2.0, "volume": 1.0},
+                    ],
+                    "target_version": "raw",
+                    "vocal_mode": "full",
+                    "tts_mix": True,
+                })
+
+            self.assertEqual(out["status"], "ok")
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertIn(str(inst_wav), cmd)
+            self.assertIn(str(tts_wav), cmd)
+            fc = cmd[cmd.index("-filter_complex") + 1]
+            self.assertIn("[1:a]atrim=start=3.000:end=5.000,volume=0", fc, "Nhạc nền Hook phải tắt tiếng")
+            self.assertIn("[2:a]atrim=start=3.000:end=5.000,asetpts=PTS-STARTPTS[ttsa0]", fc, "Giọng lồng AI của Hook phải giữ 100%, không bị mute oan")
+            self.assertIn("[bed_only_a][ttsouta]amix=inputs=2:normalize=0:duration=first[outa]", fc)
+
+    def test_manual_synthesize_cue_returns_playable_hook_audio(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "workspace"
+            ws.mkdir()
+
+            async def fake_single_tts(cue, out_dir, source, param, **kw):
+                Path(out_dir, f"{cue.index}.mp3").write_bytes(b"ID3" + b"\xff" * 256)
+
+            import ai.voice_cloning as vc_mod
+            import disk_guard
+            import voice_selection
+
+            fake_catalog = [{"id": "capcut-BV562_streaming", "source": "capcut", "param": "BV562_streaming", "label": "Mai (Nữ chuẩn)"}]
+            probe_json = json.dumps({"format": {"duration": "2.45"}})
+
+            def fake_subproc_run(cmd, **kw):
+                if cmd and cmd[0] == "ffprobe":
+                    return subprocess.CompletedProcess(cmd, 0, probe_json, "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch.object(wf, "WORKSPACE", ws), \
+                 patch.object(wf.job_tracker, "get_status", return_value={"active": False}), \
+                 patch.object(voice_selection, "catalog", return_value=fake_catalog), \
+                 patch.object(disk_guard, "ensure_free_space", return_value=None), \
+                 patch.object(vc_mod, "generate_single_tts", side_effect=fake_single_tts), \
+                 patch.object(wf.subprocess, "run", side_effect=fake_subproc_run):
+                res = asyncio.run(wf.api_manual_synthesize_cue({
+                    "stem": "vid_hook_cue",
+                    "text": "Cảnh báo nguy hiểm cực độ!",
+                    "voice_id": "capcut-BV562_streaming",
+                    "target_duration": 3.0,
+                }))
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["duration"], 2.45)
+            self.assertTrue(res["data_url"].startswith("data:audio/mpeg;base64,"))
+            self.assertIn("hook_cues", res["audio_url"])
+
 
 class TestCrossToolAndPipelineIsolation(unittest.TestCase):
     def test_active_pipeline_video_is_protected_while_other_videos_stay_editable(self):

@@ -112,6 +112,9 @@ def test_both_bot_entrypoints_install_the_access_gate():
 
 
 def test_preflight_reports_telegram_allowlist_configuration(monkeypatch, tmp_path):
+    # Production .env may have been loaded by earlier imports; keep this fixture isolated.
+    monkeypatch.delenv("TELEGRAM_ALLOWED_CHAT_IDS", raising=False)
+
     def configure_preflight(env):
         monkeypatch.setattr(v1_preflight, "_load_env", lambda _: env)
         monkeypatch.setattr(v1_preflight.importlib.util, "find_spec", lambda _: object())

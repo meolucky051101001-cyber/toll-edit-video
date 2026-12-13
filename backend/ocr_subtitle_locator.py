@@ -502,6 +502,7 @@ def select_chinese_subtitle_band(
     candidates: List[_Candidate] = []
     english_candidates: List[_Candidate] = []
     speech_ids = list(segment_texts)
+    speech_positions = {sid: index for index, sid in enumerate(speech_ids)}
     context_texts = {
         sid: ''.join(segment_texts[key] for key in speech_ids[max(0, i-1):i+2])
         for i, sid in enumerate(speech_ids)
@@ -676,6 +677,35 @@ def select_chinese_subtitle_band(
                      and other.normalized_text != item.normalized_text]
             result = any(a.segment_id != b.segment_id and
                          a.normalized_text != b.normalized_text for a in before for b in after)
+        elif (not result and len(seen_segments) == 2 and not matching_segments
+              and item.segment_id in seen_segments and seen_segments.issubset(speech_positions)
+              and max(map(speech_positions.get, seen_segments)) - min(map(speech_positions.get, seen_segments)) == 1
+              and len({other.normalized_text for other in related}) > 1):
+            # Similar but changing captions may be translations of adjacent English
+            # cues. Matching neighbours alone cannot distinguish a fixed label.
+            item_cx = (item.block["x_pct"] + item.block["max_x_pct"]) * 0.5
+            times = [other.block["sample_time"] for other in related]
+            if times and (max(times) - min(times)) <= 10.0 and abs(item_cx - 0.5) <= 0.15:
+                before = [
+                    other for other in candidates if not other.composite
+                    and other.strong_text_match and other.segment_id not in seen_segments
+                    and abs(other.center_y - item.center_y) <= 0.035
+                    and abs((other.block["x_pct"] + other.block["max_x_pct"]) * 0.5 - 0.5) <= 0.18
+                    and 0 < min(times) - other.block["sample_time"] <= 1.5
+                    and other.normalized_text != item.normalized_text
+                ]
+                after = [
+                    other for other in candidates if not other.composite
+                    and other.strong_text_match and other.segment_id not in seen_segments
+                    and abs(other.center_y - item.center_y) <= 0.035
+                    and abs((other.block["x_pct"] + other.block["max_x_pct"]) * 0.5 - 0.5) <= 0.18
+                    and 0 < other.block["sample_time"] - max(times) <= 1.5
+                    and other.normalized_text != item.normalized_text
+                ]
+                result = any(
+                    a.segment_id != b.segment_id and a.normalized_text != b.normalized_text
+                    for a in before for b in after
+                )
         reliability_cache[id(item)] = result
         return result
 
@@ -789,6 +819,20 @@ def select_chinese_subtitle_band(
             existing = list(strong_by_segment.get(segment_id, []))
             previous = strong_by_segment.get(speech_ids[position - 1], []) if position > 0 else []
             following = strong_by_segment.get(speech_ids[position + 1], []) if position + 1 < len(speech_ids) else []
+            # On long videos with silent/interjection/English cues that have no
+            # subtitle on screen, the immediate neighbour may be empty even though
+            # a rock-solid global subtitle track is established (>= 3 matched cues).
+            if not existing and not previous and not following and len(strong_by_segment) >= 3:
+                for p_idx in range(position - 2, -1, -1):
+                    cand = strong_by_segment.get(speech_ids[p_idx], [])
+                    if cand:
+                        previous = cand
+                        break
+                for f_idx in range(position + 2, len(speech_ids)):
+                    cand = strong_by_segment.get(speech_ids[f_idx], [])
+                    if cand:
+                        following = cand
+                        break
             if not existing and not previous and not following:
                 return
             if not existing and (not previous or not following) and len(strong_by_segment) < 2:

@@ -8,9 +8,13 @@ from pathlib import Path
 import tempfile
 import threading
 
+from .v1_tech_pronunciation import prepare_voice_text
+from .vieneu_tts_service import should_use_vieneu_for_capcut_mai, voice_synthesis_signature
+
 
 def raw_voice_path(folder, text, voice):
-    key = hashlib.sha256(json.dumps(["capcut", voice, text], ensure_ascii=False).encode()).hexdigest()
+    signature = voice_synthesis_signature("capcut", voice)
+    key = hashlib.sha256(json.dumps([signature, text], ensure_ascii=False).encode()).hexdigest()
     return Path(folder) / ".voice-prefetch" / (key + ".mp3")
 
 
@@ -24,16 +28,13 @@ class CapCutPrefetch:
         self.submitted = set()
 
     def submit(self, texts):
-        from .v1_tech_pronunciation import normalize_text_for_tts
+        # Local synthesis belongs to the isolated GPU-admitted speech stage.
+        if should_use_vieneu_for_capcut_mai(self.voice):
+            return
         for text in texts:
             if len(self.submitted) >= 12 or self.stopped() or self.closed.is_set():
                 break
-            spoken = normalize_text_for_tts(text.strip())
-            try:
-                from .v1_pronoun_policy import apply_voice_address_policy
-                spoken = apply_voice_address_policy(spoken, "capcut", self.voice)
-            except Exception:
-                pass
+            _, spoken = prepare_voice_text(text, "capcut", self.voice)
             path = raw_voice_path(self.folder, spoken, self.voice)
             if spoken and path not in self.submitted and not path.exists():
                 self.submitted.add(path)
@@ -49,6 +50,7 @@ class CapCutPrefetch:
             path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".mp3", delete=False) as stream:
                 tmp = Path(stream.name)
+
             with capcut_semaphore:
                 if self.closed.is_set() or self.stopped():
                     return

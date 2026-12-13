@@ -142,6 +142,9 @@ def _tts_check(root: Path) -> dict:
     capcut_ready = importlib.util.find_spec("capcut_tts_api") is not None
     vieneu_ready = importlib.util.find_spec("vieneu") is not None
     msg = f"CapCut TTS: {'sẵn sàng' if capcut_ready else 'chưa cài'}; Vie-TTS: {'sẵn sàng' if vieneu_ready else 'fallback CapCut/Edge'}"
+    assets = root / "backend" / "assets"
+    has_profile = any((assets / name).is_file() for name in ("chi_mai_profile.json", "ref_chi_mai.wav"))
+    msg += "; Chị Mai local: " + ("đã có tài nguyên" if has_profile else "chưa cài tài nguyên riêng")
     return _check("voice:tts", "pass", msg)
 
 

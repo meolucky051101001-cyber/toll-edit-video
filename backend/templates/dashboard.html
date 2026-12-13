@@ -1869,6 +1869,7 @@ header {
                 <label for="autoFemaleVoiceSelect" style="color: #f472b6; font-weight: 500;">👩 Giọng NỮ:</label>
                 <select id="autoFemaleVoiceSelect" onchange="saveVoiceAutoConfig()" style="background: var(--bg-card); color: var(--text-main); border: 1px solid var(--border); border-radius: 5px; padding: 6px 10px; font-size: 12px; outline: none; cursor: pointer;">
                   <option value="capcut-BV562_streaming">CapCut · Mai (mặc định)</option>
+                  <option value="vieneu-chimai">Vie-TTS · Chị Mai (Clone CapCut 48k)</option>
                 </select>
               </div>
               <div style="display: flex; flex-direction: column; gap: 4px;">
@@ -3157,6 +3158,7 @@ header {
       let s = String(raw).trim();
       if (s.includes('Thanh Niên Tự Tin')) return 'Nam Tự Tin · CapCut';
       if (s.includes('Á Mai')) return 'Á Mai · CapCut';
+      if (s.includes('Chị Mai')) return 'Chị Mai · Clone';
       if (s.includes('·')) {
         const parts = s.split('·');
         return parts[parts.length - 1].trim();
@@ -3342,9 +3344,15 @@ header {
           const maleSelect = document.getElementById('autoMaleVoiceSelect');
           const femaleText = femaleSelect && femaleSelect.selectedOptions && femaleSelect.selectedOptions[0] ? femaleSelect.selectedOptions[0].text : '';
           const maleText = maleSelect && maleSelect.selectedOptions && maleSelect.selectedOptions[0] ? maleSelect.selectedOptions[0].text : '';
-          if (femaleText) {
-            step6Tag.textContent = formatVoiceWithLock(femaleText);
-            step6Tag.title = `Giọng Nữ: ${femaleText} | Giọng Nam: ${maleText}${lockSuffix}`;
+          const manualLabel = (!currentVoiceAutoEnabled && window.lastVoiceAutoData && window.lastVoiceAutoData.manual_voice)
+            ? (window.lastVoiceAutoData.manual_voice.label || '')
+            : '';
+          const idleVoiceLabel = manualLabel || femaleText;
+          if (idleVoiceLabel) {
+            step6Tag.textContent = formatVoiceWithLock(idleVoiceLabel);
+            step6Tag.title = manualLabel
+              ? `Giọng thủ công đang dùng: ${manualLabel}${lockSuffix}`
+              : `Giọng Nữ: ${femaleText} | Giọng Nam: ${maleText}${lockSuffix}`;
           } else {
             step6Tag.textContent = spkLock ? 'CapCut TTS + CAM++' : 'Lồng tiếng TTS';
             step6Tag.title = 'CapCut TTS 6 luồng' + lockSuffix;
@@ -5628,10 +5636,17 @@ let inputUploading=false;
       if (btnDual) btnDual.style.opacity = '0.5';
 
       try {
+        const body = { mode: mode };
+        if (mode === 'manual') {
+          const femaleSelect = document.getElementById('autoFemaleVoiceSelect');
+          if (femaleSelect && femaleSelect.value) {
+            body.female_voice_id = femaleSelect.value;
+          }
+        }
         const res = await fetch('/api/voice-auto', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ mode: mode })
+          body: JSON.stringify(body)
         });
         if (res.ok) {
           const data = await res.json();
@@ -5652,6 +5667,7 @@ let inputUploading=false;
     }
 
     function updateVoiceAutoUI(data) {
+      window.lastVoiceAutoData = data;
       const isEnabled = !!data.enabled;
       currentVoiceAutoEnabled = isEnabled;
       currentDualVoiceEnabled = Boolean(data.dual_voice);
@@ -7383,6 +7399,7 @@ let inputUploading=false;
         { id: 'capcut-BV421_vivn_streaming', label: 'CapCut · Nhỏ Ngọt Ngào' },
         { id: 'capcut-vi_female_huong', label: 'CapCut · Nữ Phổ Thông' },
         { id: 'capcut-BV074_streaming', label: 'CapCut · Cô Gái Hoạt Ngôn' },
+        { id: 'vieneu-chimai', label: 'Vie-TTS · Chị Mai (Clone CapCut 48k)' },
         { id: 'vieneu-haidang', label: 'Vie-TTS · Hải Đăng (Nam Bắc 48k)' },
         { id: 'vieneu-maianh', label: 'Vie-TTS · Mai Anh (Nữ Bắc 48k)' },
         { id: 'vieneu-trucly', label: 'Vie-TTS · Trúc Ly (Nữ Bắc 48k)' },
@@ -7869,6 +7886,7 @@ let inputUploading=false;
       { id: 'capcut-BV074_streaming', name: 'CapCut · Cô Gái Hoạt Ngôn' },
       { id: 'capcut-multi_female_banmai', name: 'CapCut · Ban Mai' },
       { id: 'capcut-multi_female_richgirl_uranus_bigtts', name: 'CapCut · Review Phim' },
+      { id: 'vieneu-chimai', name: 'Vie-TTS · Chị Mai (Clone CapCut 48k)' },
       { id: 'vieneu-haidang', name: 'Vie-TTS · Hải Đăng (Nam Bắc 48k)' },
       { id: 'vieneu-maianh', name: 'Vie-TTS · Mai Anh (Nữ Bắc 48k)' },
       { id: 'vieneu-trucly', name: 'Vie-TTS · Trúc Ly (Nữ Bắc 48k)' },

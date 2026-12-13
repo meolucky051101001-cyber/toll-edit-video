@@ -18,6 +18,8 @@ import math
 import logging
 import asyncio
 from concurrent.futures import CancelledError as FutureCancelledError
+from batch_control import BatchStopRequested
+from ai.vieneu_tts_service import uses_vieneu
 from v1_stage_runtime import save_payload, load_payload, await_stage
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,6 +58,7 @@ except ImportError:
 
 
 QC_POLICIES = ("OFF", "REPORT_ONLY", "WARN", "BLOCK")
+SPEECH_TIMING_VERSION = 5
 
 
 def resolve_qc_policy(config=None, overrides=None, workspace_path=None) -> str:
@@ -91,6 +94,7 @@ class _ExecutionContext:
     t_job_start: float
     base_name: str
     visual_sub_to_speech: bool
+    default_delivery_dir: Optional[str | Path] = None
     video_dur_s: float = 0.0
     can_resume: bool = False
     verified_stages: list = field(default_factory=list)
@@ -335,6 +339,8 @@ class V1Orchestrator:
         progress_callback: Optional[Callable[[str, int, int, float, str, Dict[str, Any]], Any]] = None,
         resume_if_possible: bool = True,
         stop_checker: Optional[Callable[[], bool]] = None,
+        *,
+        default_delivery_dir: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
         """
         THỰC THI TRỌN VẸN PIPELINE LỒNG TIẾNG CHO TOOL V1:
@@ -348,6 +354,7 @@ class V1Orchestrator:
             video_path, job_id, output_dir, delivery_path, user_mode, overrides, resume_if_possible)
         if isinstance(c, dict):
             return c
+        c.default_delivery_dir = default_delivery_dir
         job_id, resolved_mode = c.job_id, c.resolved_mode
         active_qc_policy = resolve_qc_policy(c.effective_cfg, c.overrides, self.workspace)
         total_steps = 8 if active_qc_policy == "OFF" else len(STAGES_ORDER)
@@ -433,7 +440,6 @@ class V1Orchestrator:
                     logger.warning("Progress notification failed; keep processing job %s", job_id, exc_info=True)
 
         def check_stop():
-            from batch_processor import BatchStopRequested
             import job_tracker
             import stop_service
             if (stop_checker and stop_checker()) or job_tracker.is_stop_requested() or stop_service.is_stop_requested(self.workspace):
@@ -643,7 +649,7 @@ class V1Orchestrator:
                     asr_pos = STAGES_ORDER.index("speech_asr")
                     c.verified_stages = [s for s in c.verified_stages if STAGES_ORDER.index(s) < asr_pos]
                     logger.info("[RESUME] Recompute old transcript selection; retain extracted/separated audio")
-            if c.effective_cfg.get("speech_timing_version") != 4:
+            if c.effective_cfg.get("speech_timing_version") != SPEECH_TIMING_VERSION:
                 tts_pos = STAGES_ORDER.index("ai_tts")
                 c.verified_stages = [s for s in c.verified_stages if STAGES_ORDER.index(s) < tts_pos]
             from v1_ocr_geometry import OCR_GEOMETRY_VERSION
@@ -1295,8 +1301,8 @@ class V1Orchestrator:
                     job_tracker.record_voice_info(v_label, speaker_lock="CAM++ 512-D" if _has_spk_lock else "")
                 except Exception:
                     pass
-                uses_local_gpu_tts = v_source in ("vieneu", "vie-tts") or any(
-                    isinstance(info, dict) and info.get("source") in ("vieneu", "vie-tts")
+                uses_local_gpu_tts = uses_vieneu(v_source, v_param) or any(
+                    isinstance(info, dict) and uses_vieneu(info.get("source"), info.get("param"))
                     for info in (seg_voices or {}).values()
                 )
                 tts_engine_name = "VieNeu 48k" if uses_local_gpu_tts else "CapCut"
@@ -1369,7 +1375,7 @@ class V1Orchestrator:
                     tts_artifacts[f"audio_{i}"] = dub["path"]
                 self.manifest_manager.record_stage_complete(c.job_id, stage_id, tts_artifacts)
                 current = self.manifest_manager.load_manifest(c.job_id)
-                current.effective_config["speech_timing_version"] = 4
+                current.effective_config["speech_timing_version"] = SPEECH_TIMING_VERSION
                 current.effective_config["subtitle_ass_signature"] = ass_signature
                 c.effective_cfg["subtitle_ass_signature"] = ass_signature
                 self.manifest_manager.save_manifest(current)
@@ -1578,7 +1584,7 @@ class V1Orchestrator:
         }
         if qc_policy == "OFF":
             logger.info("[QUALITY_GATE] Đã bỏ qua bước 9 theo cấu hình (V1_QC_POLICY=OFF) — xuất thẳng video sau Stage 8.")
-            self.manifest_manager.record_stage_complete(c.job_id, "quality_gate")
+            self.manifest_manager.record_qc_skipped(c.job_id)
         else:
             await c.notify("quality_gate", 9, 96.0, "🔎 Bước 9/9: Kiểm tra chất lượng video sau render...")
             self.manifest_manager.record_stage_start(c.job_id, "quality_gate")
@@ -1619,7 +1625,7 @@ class V1Orchestrator:
                     raise asyncio.CancelledError() from exc
 
             try:
-                from v1_quality_gate import run_quality_gate
+                from v1_quality_gate import CriticalQualityError, run_quality_gate
 
                 flags_cfg = c.effective_cfg.get("feature_flags") or {}
                 if "V1_QC_VISUAL_PIXEL_CHECK" in flags_cfg:
@@ -1645,6 +1651,10 @@ class V1Orchestrator:
                 c.check_stop()
                 qc_status_val = qc_report.overall_status
                 qc_report_dict = qc_report.to_dict()
+                if qc_policy == "BLOCK" and qc_status_val == "FAILED":
+                    raise CriticalQualityError("Quality Gate BLOCK: failed report")
+                self.manifest_manager.record_stage_metrics(
+                    c.job_id, "quality_gate", {"policy": qc_policy, "result": qc_status_val})
                 report_path = self.workspace / "bot_system" / "qc_reports" / f"{c.job_id}.qc.json"
                 artifacts = {"qc_report": str(report_path)} if report_path.is_file() else None
                 self.manifest_manager.record_stage_complete(c.job_id, "quality_gate", artifacts)
@@ -1665,14 +1675,15 @@ class V1Orchestrator:
         published_path = str(final_video)
         effective_delivery = c.delivery_path
         if not effective_delivery:
-            default_out_dir = os.getenv("AUTODUB_OUTPUT_DIR", "D:\\banve")
+            default_out_dir = c.default_delivery_dir or os.getenv("AUTODUB_OUTPUT_DIR", "D:\\banve")
             from ai.v1_auto_voice import female_output_dir_for_job
             female_out_dir = female_output_dir_for_job(c.out_dir)
             if female_out_dir:
                 logger.info("[DELIVERY_GUARD] Video giong nu, xuat vao thu muc: %s", female_out_dir)
                 default_out_dir = str(female_out_dir)
-            if default_out_dir and os.path.isdir(default_out_dir):
-                effective_delivery = Path(default_out_dir) / f"Dubbed_{c.base_name}.mp4"
+            if default_out_dir and (c.default_delivery_dir or os.path.isdir(default_out_dir)):
+                safe_stem = c.base_name.rstrip(". ") or "video"
+                effective_delivery = Path(default_out_dir) / f"Dubbed_{safe_stem}.mp4"
 
         if effective_delivery:
             del_p = Path(effective_delivery)
@@ -1689,6 +1700,15 @@ class V1Orchestrator:
             self.manifest_manager.record_stage_failure(c.job_id, "delivery", message)
             raise RuntimeError(message)
 
+        # Only announce completion after the durable receipt has been saved.
+        c.manifest = self.manifest_manager.load_manifest(c.job_id)
+        if not c.manifest:
+            raise RuntimeError(f"Missing manifest at publish: {c.job_id}")
+        c.manifest.status = "completed"
+        c.manifest.error_message = None
+        c.manifest.output_video_path = published_path
+        self.manifest_manager.save_manifest(c.manifest)
+
         # Ghi nhận thời gian render/edit vào render_history và job_tracker vĩnh viễn
         job_duration_s = round(time.time() - c.t_job_start, 1)
         try:
@@ -1696,9 +1716,6 @@ class V1Orchestrator:
             record_render_duration(published_path, job_duration_s)
             record_render_duration(Path(published_path).name, job_duration_s)
             record_render_duration(c.v_path.name, job_duration_s)
-            if c.delivery_path:
-                record_render_duration(str(c.delivery_path), job_duration_s)
-                record_render_duration(Path(c.delivery_path).name, job_duration_s)
         except Exception as rh_err:
             logger.warning("Không thể ghi nhận render_history: %s", rh_err)
 
@@ -1709,13 +1726,6 @@ class V1Orchestrator:
             tracker_finalized = True
         except Exception as tracker_err:
             logger.warning("Không thể ghi nhận hoàn tất job: %s", tracker_err)
-
-        c.manifest = self.manifest_manager.load_manifest(c.job_id)
-        if not c.manifest:
-            raise RuntimeError(f"Missing manifest at publish: {c.job_id}")
-        c.manifest.status = "completed"
-        c.manifest.output_video_path = published_path
-        self.manifest_manager.save_manifest(c.manifest)
 
         try:
             from workspace_cleaner import clean_completed_job_intermediate_files, clean_stale_downloads

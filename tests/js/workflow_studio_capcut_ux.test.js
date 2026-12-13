@@ -62,6 +62,8 @@ function makeElement(id, opts = {}) {
     src: "",
     currentTime: 0,
     duration: opts.duration !== undefined ? opts.duration : 20,
+    readyState: opts.readyState !== undefined ? opts.readyState : 0,
+    currentSrc: opts.currentSrc || '',
     paused: opts.paused !== undefined ? opts.paused : true,
     muted: false,
     volume: 1,
@@ -140,6 +142,14 @@ function makeElement(id, opts = {}) {
   return el;
 }
 
+async function waitForCondition(predicate, message, maxTurns = 100) {
+  for (let turn = 0; turn < maxTurns; turn++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(message);
+}
+
 function createStudioHarness(opts = {}) {
   const scripts = extractInlineScripts(htmlSource);
   assert.strictEqual(scripts.length, 3, "workflow.html phải có đúng 3 inline script blocks hợp lệ");
@@ -151,7 +161,7 @@ function createStudioHarness(opts = {}) {
     return el;
   };
 
-  reg("mainPlayer", { tagName: "VIDEO", duration: 20, paused: true });
+  reg("mainPlayer", { tagName: "VIDEO", duration: 20, readyState: 1, currentSrc: "/stream/fixture.mp4", paused: true });
   reg("bgBlurVideo", { tagName: "VIDEO", duration: 20, paused: true });
   reg("bgMotionVideo", { tagName: "VIDEO", duration: 20, paused: true });
   reg("vocalIsolationPlayer", { tagName: "AUDIO", duration: 20, paused: true });
@@ -312,6 +322,7 @@ function createStudioHarness(opts = {}) {
       documentElement: makeElement("html", { tagName: "HTML" }),
     },
     window: null,
+    AbortController,
     fetch: opts.fetch || (async () => ({ ok: true, json: async () => ({}) })),
     setTimeout(fn, ms) {
       if (opts.immediatePoll && typeof fn === "function" && (ms === 1000 || ms === 500 || ms === 800)) {
@@ -363,6 +374,8 @@ function createStudioHarness(opts = {}) {
       updatePlayhead,
       seekTimelineToRatio,
       updateSubtitlesOverlay,
+      toggleSampleSubVisibility,
+      debounceSaveSubtitles,
       handleCanvasStageClick,
       toggleToolbarVoicePreview,
       stopVoicePreview,
@@ -412,7 +425,7 @@ test("DOM tối giản chuẩn CapCut: bỏ Kịch Bản, bỏ link lặp, gộp
   assert.ok(!htmlSource.includes("timeline-toolbar-row1"), "Đã bỏ thanh công cụ 2 tầng rườm rà");
   assert.ok(!htmlSource.includes("timeline-toolbar-row2"), "Đã bỏ thanh công cụ tầng 2 trùng lặp");
   assert.ok(htmlSource.includes("timeline-capcut-toolbar"), "Có thanh công cụ CapCut 1 hàng gọn gàng");
-  assert.ok(htmlSource.includes("/static/js/timeline.js?v=7"), "Cache-buster timeline.js?v=7 được nạp");
+  assert.ok(htmlSource.includes("/static/js/timeline.js?v=9"), "Cache-buster timeline.js?v=9 được nạp");
   assert.ok(/\.timeline-tracks\s*\{[^}]*overflow-y:\s*auto\s*!important/s.test(htmlSource), "Khu vực tracks cho phép cuộn dọc để không bao giờ che mất Chữ & Logo / Nhạc & SFX");
   assert.ok(htmlSource.includes('id="subBgOpacitySlider" min="0"'), "Thanh kéo độ đậm nền cho phép kéo về 0% (trong suốt)");
 });
@@ -561,6 +574,8 @@ test("Khi phát video qua khoảng lặng giữa 2 câu phụ đề, không bị
     { index: 1, start: 1.0, end: 3.0, text: "Câu một" },
     { index: 2, start: 5.0, end: 7.0, text: "Câu hai" },
   ]);
+  // The real UI hides the overlay by default; enable it through its visible toggle.
+  studio.toggleSampleSubVisibility();
 
   player.paused = false;
   player.currentTime = 4.0; // khoảng lặng giữa câu 1 và câu 2
@@ -728,8 +743,15 @@ test("Quy trình Tạo Phụ Đề (Sub Trung -> Dịch): nạp thẳng lên Tra
   });
   studio.setCurrentVideoVersion("final");
 
+  // A debounced subtitle edit must be flushed before starting the manual job.
+  studio.setSubtitles([{ index: 1, start: 0.1, end: 1.0, text: "Bản phụ đề đang sửa" }]);
+  studio.debounceSaveSubtitles();
+
   // 1. Chạy Sub Trung -> Track 1 hiển thị ngay 2 câu tiếng Trung mà không bị rỗng
   await studio.runManualJob("cn", elements.get("btnManualCn"));
+  const saveIndex = calls.findIndex((c) => c.url.includes("/api/workflow/save-subtitles"));
+  const generateCnIndex = calls.findIndex((c) => c.url.includes("/api/workflow/manual/generate-cn"));
+  assert.ok(saveIndex >= 0 && saveIndex < generateCnIndex, "Tác vụ phải chờ phụ đề đang sửa được lưu trước khi gửi job Sub Trung");
   assert.strictEqual(elements.get("chineseSubtitlesTrack").children.length, 2, "Track 1 phải nạp ngay 2 câu Sub Trung");
   assert.ok(elements.get("chineseTrackStatus").innerText.includes("2 câu"));
 
@@ -737,6 +759,8 @@ test("Quy trình Tạo Phụ Đề (Sub Trung -> Dịch): nạp thẳng lên Tra
   await studio.runManualJob("translate", elements.get("btnManualTranslate"));
   const trCall = calls.find((c) => c.url.includes("/api/workflow/manual/translate"));
   assert.strictEqual(trCall.body.chinese_subtitles.length, 2);
+  // Version switching is asynchronous because timeline drafts are flushed first.
+  assert.strictEqual(await studio.switchVideoVersion("raw"), true);
   assert.strictEqual(studio.getCurrentVideoVersion(), "raw", "Sau khi dịch tự chuyển sang phôi gốc để thấy chữ mới ngay");
   assert.strictEqual(elements.get("subtitlesTrack").children.length, 2, "Track 2 hiển thị đủ 2 câu tiếng Việt");
 
@@ -745,7 +769,8 @@ test("Quy trình Tạo Phụ Đề (Sub Trung -> Dịch): nạp thẳng lên Tra
   assert.strictEqual(rate9Words.wordCount, 9);
   assert.strictEqual(rate9Words.level, "ok", "9 âm tiết / 2.2s (~4.1 từ/s) là tốc độ tự nhiên, không được báo lỗi DÀI");
 
-  // 4. Khi hiển thị câu phụ đề trên màn hình 9:16, #subOriginalText luôn ẩn để không đè chồng chữ Trung lên video
+  // 4. The subtitle overlay starts hidden; enable it via the UI before checking the translated cue.
+  studio.toggleSampleSubVisibility();
   elements.get("mainPlayer").currentTime = 1.0;
   studio.updateSubtitlesOverlay();
   assert.strictEqual(elements.get("subVietnameseText").innerText, "Ai cần đóng hàng nhiều thì chốt ngay nhé");
@@ -800,6 +825,7 @@ test("Quy trình Tách Giọng Nói BS-RoFormer: đồng bộ nhạc nền, tự
   const mainPlayer = elements.get("mainPlayer");
   const vocalPlayer = elements.get("vocalIsolationPlayer");
   studio.setCurrentVideo({ stem: "vid_a", filename: "vid_a.mp4" });
+  studio.setCurrentVideoData({ stem: "vid_a", raw_video_url: "/stream/vid_a.mp4", video_url: "/stream/vid_a.mp4", subtitles: [], steps: {} });
 
   // 1. Khi lỗi kết nối/GPU lúc kích hoạt tách âm ở chế độ no_vocals -> tự quay về 'full' và không bị câm tiếng mainPlayer
   shouldFailTrigger = true;
@@ -870,7 +896,8 @@ test("Quy trình Lồng Tiếng Studio (Tạo Giọng & Đọc Lại 1 Câu): ph
     has_final: true,
     steps: { step5: { ready: false } },
   });
-  studio.setCurrentVideoVersion("final");
+  studio.setCurrentVideoVersion("raw");
+  assert.strictEqual(await studio.switchVideoVersion("final"), true, "Đổi phiên bản phải đợi timeline chuẩn bị xong");
   studio.setVocalTracks({
     has_separated: true,
     has_instrumental: true,
@@ -883,10 +910,12 @@ test("Quy trình Lồng Tiếng Studio (Tạo Giọng & Đọc Lại 1 Câu): ph
   ]);
   studio.initVideoClipsForCurrentVideo(true);
 
-  // Gọi Tạo Giọng -> chạy job ngầm & tự bật đồng bộ giọng mới
+  // Gọi Tạo Giọng -> fire-and-forget action; wait for the job result and version switch.
   studio.manualGenerateTts();
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
+  await waitForCondition(() => {
+    const state = studio.getManualTtsState();
+    return state.has_track && state.active && studio.getCurrentVideoVersion() === "raw" && !elements.get("btnManualTts").disabled;
+  }, "TTS action should finish, enable sync playback, and switch back to the raw source");
 
   const ttsState = studio.getManualTtsState();
   assert.strictEqual(ttsState.has_track, true);

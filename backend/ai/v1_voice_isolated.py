@@ -120,18 +120,22 @@ async def generate_dubbing_audio_isolated(segments, output_folder, voice_source=
             if not isinstance(data, list):
                 raise RuntimeError(f"Voice worker returned invalid data type: {type(data)}")
 
-            # Đồng bộ lại nội dung phụ đề đã rút gọn và chuẩn hóa key duration
+            # Apply only the display channel, including any approved condensation.
+            by_index = {s.index: s for s in segments}
+            seen = set()
             for dub in data:
                 if isinstance(dub, dict):
                     if "duration" not in dub:
                         dub["duration"] = dub.get("actual_audio_duration", 0.0)
                     d_idx = dub.get("index")
-                    d_content = dub.get("content")
-                    if d_idx is not None and d_content:
-                        for s in segments:
-                            if getattr(s, "index", None) == d_idx:
-                                s.content = d_content
-                                break
+                    if d_idx not in by_index or d_idx in seen or dub.get("error"):
+                        raise SpeechTimingError("Voice worker returned duplicate, failed or unknown cue")
+                    seen.add(d_idx)
+            if seen and seen != by_index.keys():
+                raise SpeechTimingError("Voice worker returned incomplete speech")
+            for dub in data:
+                if isinstance(dub, dict) and dub.get("display_text"):
+                    by_index[dub["index"]].content = dub["display_text"]
 
             return data
     cancelled = __import__('threading').Event()

@@ -1,14 +1,21 @@
 """Global validated speech cache shared across all jobs to save API quota."""
 import hashlib
 import json
-import os
-import shutil
+import logging
+import math
 from pathlib import Path
 
-GLOBAL_CACHE_DIR = Path(__file__).parent.parent / "voice_cache"
-GLOBAL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+import soundfile as sf
 
-CACHE_KEY_VERSION = 12  # Invalidate audio before the shared 1.00x-1.50x policy.
+from pipeline_v2.atomic_io import atomic_copy_file, atomic_write_json
+from v1_speech_guard import natural_speed_limit
+from .v1_tech_pronunciation import prepare_voice_text
+from .vieneu_tts_service import voice_synthesis_signature
+
+logger = logging.getLogger(__name__)
+GLOBAL_CACHE_DIR = Path(__file__).parent.parent / "voice_cache"
+
+CACHE_KEY_VERSION = 13
 
 def voice_cache_key(segment, voice_source, voice_param, max_duration=None):
     model = Path(str(voice_param))
@@ -16,28 +23,10 @@ def voice_cache_key(segment, voice_source, voice_param, max_duration=None):
     if model.is_file():
         stat = model.stat()
         fingerprint = (stat.st_size, stat.st_mtime_ns)
-    # Target duration rounded to 2 decimal places to match exact reading window
-    if max_duration is not None:
-        target_dur = round(float(max_duration), 4)
-    else:
-        target_dur = round((segment.end - segment.start).total_seconds(), 2)
-    content = segment.content.strip()
-    try:
-        from ai.v1_tech_pronunciation import normalize_text_for_tts
-        content = normalize_text_for_tts(content)
-    except Exception:
-        pass
-    try:
-        from ai.v1_pronoun_policy import apply_voice_address_policy
-        content = apply_voice_address_policy(content, voice_source, voice_param)
-    except Exception:
-        pass
-    from v1_speech_guard import natural_speed_limit
+    target_dur = float(max_duration) if max_duration is not None else (segment.end - segment.start).total_seconds()
+    _, content = prepare_voice_text(segment.content, voice_source, voice_param)
     raw = [CACHE_KEY_VERSION, content, voice_source, str(voice_param), fingerprint, target_dur,
-           natural_speed_limit()]
-    if voice_source in ("vieneu", "vie-tts"):
-        from ai.vieneu_tts_service import vieneu_prosody_signature
-        raw.append(vieneu_prosody_signature())
+           natural_speed_limit(), voice_synthesis_signature(voice_source, str(voice_param))]
     return hashlib.sha256(json.dumps(raw, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 def is_valid_audio(audio_path: str | Path, min_duration: float = 0.15) -> bool:
@@ -58,74 +47,60 @@ def is_valid_audio(audio_path: str | Path, min_duration: float = 0.15) -> bool:
     except Exception:
         pass
     try:
-        import soundfile as sf
         info = sf.info(str(p))
         return info.duration >= min_duration
     except Exception:
         return False
 
 
-def read_voice_cache(path, key, text_content="", max_duration=None):
-    # 1. Check job-local cache
-    try:
-        item = json.loads(Path(str(path)+".cache.json").read_text(encoding="utf-8"))
-        stat = Path(path).stat()
-        if (item["key"]==key and item["size"]==stat.st_size and
-                item["mtime"]==stat.st_mtime_ns and stat.st_size>128):
-            if max_duration is not None and item.get("duration", 0) > max_duration + 0.005:
-                return None  # Cached audio exceeds allowable reading window, re-fit!
-            if is_valid_audio(path):
-                import soundfile as sf
-                measured = float(sf.info(str(path)).duration)
-                return measured if max_duration is None or measured <= max_duration + 0.005 else None
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-        
-    # 2. Check global cache
-    global_audio = GLOBAL_CACHE_DIR / f"{key}.mp3"
-    global_meta = GLOBAL_CACHE_DIR / f"{key}.json"
-    
-    try:
-        if global_audio.exists() and global_meta.exists():
-            item = json.loads(global_meta.read_text(encoding="utf-8"))
-            if max_duration is not None and item.get("duration", 0) > max_duration + 0.005:
-                return None  # Cached audio exceeds allowable reading window, re-fit!
-            if global_audio.stat().st_size > 128 and is_valid_audio(global_audio):
-                import soundfile as sf
-                measured = float(sf.info(str(global_audio)).duration)
-                if max_duration is not None and measured > max_duration + 0.005:
-                    return None
-                # Global Cache HIT
-                shutil.copy2(global_audio, path)
-                write_voice_cache(path, key, measured, text_content, skip_global=True)
-                short_txt = text_content[:40].replace('\n', ' ')
-                print(f"✅ [CACHE HIT] Tái sử dụng audio: '{short_txt}...'")
-                return measured
-    except Exception:
-        pass
-        
+def read_voice_cache(path, key, text_content="", max_duration=None, *, metadata=None):
+    target = Path(path)
+    local_meta = Path(str(path) + ".cache.json")
+    for audio, meta in ((target, local_meta), (GLOBAL_CACHE_DIR / f"{key}.mp3", GLOBAL_CACHE_DIR / f"{key}.json")):
+        try:
+            item = json.loads(meta.read_text(encoding="utf-8"))
+            if item["key"] != key or item["size"] != audio.stat().st_size:
+                continue
+            speed = float(item["speed_ratio"])
+            if not 1 <= speed <= natural_speed_limit() + 1e-9:
+                continue
+            if hashlib.sha256(audio.read_bytes()).hexdigest() != item["sha256"] or not is_valid_audio(audio):
+                continue
+            measured = float(sf.info(str(audio)).duration)
+            if not math.isfinite(measured) or measured <= 0:
+                continue
+            if max_duration is not None and measured > max_duration + 0.005:
+                continue
+            if audio != target:
+                atomic_copy_file(audio, target)
+                # A concurrent producer may have replaced the global entry.
+                if hashlib.sha256(target.read_bytes()).hexdigest() != item["sha256"]:
+                    continue
+                atomic_write_json(local_meta, item)
+            if metadata is not None:
+                metadata["speed_ratio"] = speed
+            return measured
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            continue
     return None
 
-def write_voice_cache(path, key, duration, text_content="", skip_global=False):
-    # Chi ghi cache neu audio hop le va giai ma duoc
-    if not is_valid_audio(path):
-        return
 
-    # Job local
-    stat = Path(path).stat()
-    dest = Path(str(path)+".cache.json")
-    temp = Path(str(dest)+".tmp")
-    temp.write_text(json.dumps(dict(key=key, size=stat.st_size, mtime=stat.st_mtime_ns,
-                                   duration=duration)), encoding="utf-8")
-    os.replace(temp, dest)
-    
-    # Global
-    if not skip_global:
-        try:
-            global_audio = GLOBAL_CACHE_DIR / f"{key}.mp3"
-            global_meta = GLOBAL_CACHE_DIR / f"{key}.json"
-            if not global_audio.exists() or global_audio.stat().st_size == 0:
-                shutil.copy2(path, global_audio)
-                global_meta.write_text(json.dumps(dict(duration=duration, text=text_content)), encoding="utf-8")
-        except Exception:
-            pass
+def write_voice_cache(path, key, duration, text_content="", skip_global=False, *, speed_ratio=1.0):
+    """The metadata is the commit record. A partial or mismatched pair is a miss."""
+    try:
+        audio = Path(path)
+        if not math.isfinite(duration) or duration <= 0 or not 1 <= speed_ratio <= natural_speed_limit() + 1e-9:
+            return
+        if not is_valid_audio(audio):
+            return
+        measured = float(sf.info(str(audio)).duration)
+        if not math.isfinite(measured) or measured <= 0 or abs(measured - duration) > .005:
+            return
+        item = dict(key=key, size=audio.stat().st_size, duration=measured, speed_ratio=speed_ratio,
+                    sha256=hashlib.sha256(audio.read_bytes()).hexdigest())
+        atomic_write_json(Path(str(path) + ".cache.json"), item)
+        if not skip_global:
+            atomic_copy_file(audio, GLOBAL_CACHE_DIR / f"{key}.mp3")
+            atomic_write_json(GLOBAL_CACHE_DIR / f"{key}.json", item)
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        logger.warning("Could not cache speech clip: %s", type(exc).__name__)

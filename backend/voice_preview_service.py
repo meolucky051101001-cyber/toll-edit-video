@@ -19,6 +19,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ai.vieneu_tts_service import voice_synthesis_signature
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -66,6 +68,7 @@ FALLBACK_CATALOG = [
     {"id": "capcut-BV421_vivn_streaming", "label": "CapCut · Nhỏ Ngọt Ngào", "source": "capcut", "param": "BV421_vivn_streaming"},
     {"id": "capcut-vi_female_huong", "label": "CapCut · Nữ Phổ Thông", "source": "capcut", "param": "vi_female_huong"},
     {"id": "capcut-BV074_streaming", "label": "CapCut · Cô Gái Hoạt Ngôn", "source": "capcut", "param": "BV074_streaming"},
+    {"id": "vieneu-chimai", "label": "Vie-TTS · Chị Mai (Clone CapCut 48k)", "source": "vieneu", "param": "Chi Mai"},
     {"id": "vieneu-haidang", "label": "Vie-TTS · Hải Đăng", "source": "vieneu", "param": "Hải Đăng"},
     {"id": "vieneu-maianh", "label": "Vie-TTS · Mai Anh", "source": "vieneu", "param": "Mai Anh"},
     {"id": "microsoft-hoaimy", "label": "Microsoft · Hoài My (Nữ)", "source": "edge", "param": "vi-VN-HoaiMyNeural"},
@@ -111,7 +114,11 @@ def get_voice_catalog() -> List[Dict[str, Any]]:
         if p.is_file():
             try:
                 with open(p, "r", encoding="utf-8-sig") as f:
-                    return json.load(f)
+                    items = json.load(f)
+                if isinstance(items, list):
+                    from voice_selection import _merge_builtin_cloned_voices
+                    return _merge_builtin_cloned_voices(items)
+                return items
             except Exception as e:
                 logger.warning("Lỗi đọc voice_catalog.json từ %s: %s", p, e)
     return FALLBACK_CATALOG
@@ -122,6 +129,7 @@ def resolve_verified_sample(voice_id: str) -> Optional[Path]:
     candidates = [
         ws / "bot_system" / "control" / "voice_checks",
         ws / "control" / "voice_checks",
+        PATHS.project_root / "workspace" / "control" / "voice_checks",
         PATHS.shared_assets_dir / "bot_system" / "control" / "voice_checks",
         PATHS.shared_assets_dir / "control" / "voice_checks",
     ]
@@ -233,8 +241,8 @@ def clean_cache(max_size_mb: int = 50, ttl_days: int = 7) -> None:
     _save_cache_index(retained)
 
 
-def compute_preview_hash(voice_id: str, speed: float, text: str) -> str:
-    key_str = f"{voice_id.strip()}::{speed:.2f}::{text.strip()}"
+def compute_preview_hash(voice_id: str, speed: float, text: str, *, source="", param="", pitch="+0Hz") -> str:
+    key_str = json.dumps([voice_id.strip(), speed, text.strip(), pitch, voice_synthesis_signature(source, param)])
     return hashlib.sha256(key_str.encode("utf-8")).hexdigest()[:24]
 
 
@@ -281,7 +289,7 @@ async def synthesize_voice_preview(
     source = voice_info.get("source", "edge")
     param = voice_info.get("param", "")
 
-    cache_hash = compute_preview_hash(voice_id, speed, text)
+    cache_hash = compute_preview_hash(voice_id, speed, text, source=source, param=param, pitch=pitch)
     cache_dir = get_cache_dir()
     cached_file = cache_dir / f"{cache_hash}.mp3"
     preview_id = f"pv_{cache_hash[:16]}"
@@ -370,8 +378,15 @@ async def synthesize_voice_preview(
                 elif source == "capcut":
                     try:
                         from ai.voice_cloning import _run_capcut_tts
+                        from ai.vieneu_tts_service import run_capcut_or_cloned_mai_sync
                         capcut_voice = param or "BV562_streaming"
-                        await asyncio.to_thread(_run_capcut_tts, text, str(temp_raw), capcut_voice)
+                        await asyncio.to_thread(
+                            run_capcut_or_cloned_mai_sync,
+                            text,
+                            str(temp_raw),
+                            capcut_voice,
+                            lambda: _run_capcut_tts(text, str(temp_raw), capcut_voice),
+                        )
                         synthesized = temp_raw.is_file() and temp_raw.stat().st_size > 128
                     except Exception as e:
                         logger.warning("CapCut TTS thất bại (%s), thử fallback sample hoặc Edge TTS: %s", voice_id, e)

@@ -605,6 +605,173 @@ class EndpointTests(unittest.TestCase):
         response = self.client.post("/api/handoff/import", json=cue_payload(source_video=str(outside)))
         self.assertEqual(response.status_code, 400)
 
+    def test_persisted_status_recovers_after_memory_reset_and_marks_interrupted_active(self):
+        imported = self.client.post(
+            "/api/handoff/import",
+            json=cue_payload(source_video=str(self.video), stem="seed-persist"),
+        ).json()
+        stem = imported["stem"]
+        with patch.object(
+            hf,
+            "_execute_render",
+            return_value={"delivered": str(OUTPUT_DIR / f"Dubbed_{stem}.mp4"), "voiced_count": 2},
+        ):
+            job_id = self._enqueue(stem)["job_id"]
+            done_body = self._await_status(job_id, {"done"})
+            self.assertEqual(done_body["status"], "done")
+            self.assertTrue(wait_render_queue_idle())
+
+        with hf._JOBS_LOCK:
+            hf._HANDOFF_JOBS.clear()
+        recovered = self._status(job_id)
+        self.assertEqual(recovered["status"], "done")
+        self.assertEqual(recovered["progress"], 100)
+
+        interrupted_id = "deadbeef1234"
+        status_file = self.workspace / stem / "handoff_status.json"
+        status_file.write_text(
+            json.dumps({
+                "job_id": interrupted_id,
+                "stem": stem,
+                "status": "running",
+                "progress": 42,
+                "stage": "Đang tạo giọng...",
+            }),
+            encoding="utf-8",
+        )
+        recovered_err = self._status(interrupted_id)
+        self.assertEqual(recovered_err["status"], "error")
+        self.assertIn("khởi động lại", recovered_err["error"])
+
+class RenderPipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        app = FastAPI()
+        app.include_router(hf.router)
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        self.assertTrue(wait_render_queue_idle())
+        self.workspace = STUDIO.use_workspace(isolated_workspace(self.id()))
+        with hf._JOBS_LOCK:
+            hf._HANDOFF_JOBS.clear()
+        self.video = write_video(SX_JOBS, "clip.mp4")
+        patcher_allow = allowlisted_env()
+        patcher_allow.start()
+        self.addCleanup(patcher_allow.stop)
+        patcher_wf = patch.object(hf, "_wf", lambda: STUDIO)
+        patcher_wf.start()
+        self.addCleanup(patcher_wf.stop)
+
+    def test_delivered_filename_and_isolated_render_pipeline(self):
+        stem = "subextract_" + "a1b2c3d4" + "0" * 24
+        name = hf._delivered_filename(
+            stem,
+            {"source_filename": r"D:\banve\如何养一只小肥鱼教程:test.mp4"},
+            {},
+        )
+        self.assertEqual(name, "Dubbed_如何养一只小肥鱼教程_test_a1b2c3d4.mp4")
+        self.assertEqual(hf._delivered_filename(stem, {}, {}), f"Dubbed_{stem}.mp4")
+
+        imported = self.client.post(
+            "/api/handoff/import",
+            json={
+                "source_video": str(self.video),
+                "source_filename": "tutorial_video.mp4",
+                "target_lang": "vi",
+                "cues": [
+                    {"start": 0.0, "end": 1.5, "text": "你好", "trans": "Xin chào", "box": [0.1, 0.78, 0.9, 0.88]},
+                    {"start": 1.6, "end": 3.0, "text": "纯中文", "trans": "纯中文", "box": [0.1, 0.78, 0.9, 0.88]},
+                ],
+            },
+        ).json()
+        job_stem = imported["stem"]
+        job_dir = self.workspace / job_stem
+        no_vocals = job_dir / "separated_audio" / "no_vocals.wav"
+        mix_calls = []
+        tts_calls = []
+
+        def fake_run(cmd, timeout=900, job_id=""):
+            Path(cmd[-1]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd[-1]).write_bytes(b"RIFF" + b"\x00" * 128)
+
+        def fake_sep(wav, sep_dir, *, sep_mode, job_id):
+            sep_dir.mkdir(parents=True, exist_ok=True)
+            voc = sep_dir / "vocals.wav"
+            voc.write_bytes(b"RIFF" + b"\x00" * 64)
+            no_vocals.write_bytes(b"RIFF" + b"\x00" * 64)
+            return str(voc), str(no_vocals)
+
+        async def fake_tts(segs, out_dir, **kw):
+            tts_calls.append(([s.content for s in segs], kw["voice_source"], kw["voice_param"]))
+            out = Path(out_dir) / "seg_1.mp3"
+            out.write_bytes(b"ID3" + b"\x00" * 128)
+            return [{"index": segs[0].index, "path": str(out), "error": None}]
+
+        def fake_mix(bg_wav, dubbing, mixed_path, **kw):
+            mix_calls.append((Path(bg_wav), kw["original_volume_db"], kw["dubbing_volume_db"]))
+            Path(mixed_path).write_bytes(b"RIFF" + b"\x00" * 256)
+
+        def fake_process_video(video_path, ass_path, mixed_path, out_path, **kw):
+            Path(out_path).write_bytes(b"\x00" * 16384)
+            return out_path
+
+        job_id = "unitrender01"
+        with hf._JOBS_LOCK:
+            hf._register_locked(job_id, job_stem)
+
+        import ai.v1_voice_isolated as iso_mod
+        import v1_gpu_gatekeeper as gate_mod
+        import video_utils as vu_mod
+
+        with patch.object(hf, "_run", side_effect=fake_run), patch.object(
+            hf, "_has_audio_stream", return_value=True
+        ), patch.object(
+            hf, "_probe_video", return_value=(1080, 1920, 4.0)
+        ), patch.object(
+            hf, "_run_vocal_separation", side_effect=fake_sep
+        ), patch.object(
+            hf, "_check_residual_speech", return_value=False
+        ), patch.object(
+            hf, "_resolve_voice", return_value=("vieneu", "Chi Mai", "VieNeu / Chí Mai")
+        ), patch.object(
+            hf, "_load_audio_settings",
+            return_value={
+                "bgm_volume_db": -2.0,
+                "dubbing_volume_db": 1.0,
+                "separation_mode": "roformer",
+                "ducking_mode": "soft",
+                "script_mode": "default",
+            },
+        ), patch.object(
+            iso_mod, "generate_dubbing_audio_isolated", side_effect=fake_tts
+        ), patch.object(
+            vu_mod, "mix_audio_pydub", side_effect=fake_mix
+        ), patch.object(
+            vu_mod, "process_video", side_effect=fake_process_video
+        ), patch.object(
+            gate_mod, "gpu_gatekeeper", side_effect=lambda *a, **k: nullcontext()
+        ):
+            res = hf._execute_render(
+                job_id,
+                job_stem,
+                {"stem": job_stem, "voice_id": "vieneu:Chi Mai", "audio_filter_mode": "roformer"},
+            )
+            mute_res = hf._execute_render(
+                job_id,
+                job_stem,
+                {"stem": job_stem, "voice_id": "vieneu:Chi Mai", "audio_filter_mode": "mute"},
+            )
+
+        self.assertEqual(tts_calls[0][0], ["Xin chào"])
+        self.assertEqual(tts_calls[0][1], "vieneu")
+        self.assertEqual(mix_calls[0], (no_vocals, -2.0, 1.0))
+        self.assertTrue(mix_calls[1][0].name == "bgm_muted.wav")
+        self.assertEqual(mix_calls[1][1], -60.0)
+        self.assertTrue(res["separation_applied"])
+        self.assertTrue(res["output_name"].startswith("Dubbed_tutorial_video_"))
+        self.assertTrue(Path(mute_res["delivered"]).is_file())
+
 
 class SourceSafetyTests(unittest.TestCase):
     def test_router_is_mounted_without_touching_orchestrator(self):
