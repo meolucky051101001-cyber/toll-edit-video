@@ -487,14 +487,14 @@ def test_cloud_default_female_male_voices_are_trucly_and_haidang(tmp_path: Path,
     assert 'value="vieneu-trucly"' in html
     assert 'value="vieneu-haidang"' in html
     reqs = (repo_root / "backend" / "cloud" / "gpu_scripts" / "requirements_cloud.txt").read_text(encoding="utf-8")
-    assert "vieneu==3.8.5" in reqs
+    assert "vieneu==3.8.7" in reqs
     assert "transformers==4.57.6" in reqs
     assert "safetensors==0.8.0" in reqs
     manifest = json.loads(
         (repo_root / "backend" / "cloud" / "gpu_scripts" / "cloud_env_manifest.json").read_text(encoding="utf-8")
     )
     pinned = {item["package"]: item["version"] for item in manifest["pinned_packages"]}
-    assert pinned["vieneu"] == "3.8.5"
+    assert pinned["vieneu"] == "3.8.7"
     assert pinned["transformers"] == "4.57.6"
     assert pinned["safetensors"] == "0.8.0"
 
