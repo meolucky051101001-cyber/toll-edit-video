@@ -353,6 +353,63 @@ def build_watermark_filter(cfg: Dict[str, Any], tw: int, th: int) -> str:
     return filt
 
 
+AUDIO_DENOISE_PRESETS: Dict[str, str] = {
+    "light": "afftdn=nr=8:nf=-30",
+    "medium": "afftdn=nr=14:nf=-25",
+    "strong": "afftdn=nr=22:nf=-20",
+}
+
+
+def _normalize_audio_filters(raw: Any) -> Optional[Dict[str, Any]]:
+    """Chuẩn hóa cấu hình lọc âm FFmpeg (denoise/highpass/voice_enhance/loudnorm). Trả None nếu tắt hết."""
+    if not isinstance(raw, dict):
+        return None
+    denoise = str(raw.get("denoise", "off") or "off").strip().lower()
+    if denoise not in ("off", "light", "medium", "strong"):
+        denoise = "off"
+    highpass = bool(raw.get("highpass", False))
+    voice_enhance = bool(raw.get("voice_enhance", raw.get("voiceEnhance", False)))
+    loudnorm = bool(raw.get("loudnorm", False))
+    if denoise == "off" and not highpass and not voice_enhance and not loudnorm:
+        return None
+    return {
+        "denoise": denoise,
+        "highpass": highpass,
+        "voice_enhance": voice_enhance,
+        "loudnorm": loudnorm,
+    }
+
+
+def _build_audio_filter_chain(
+    filters: Optional[Dict[str, Any]],
+    *,
+    include_pre_mix: bool = True,
+    include_loudnorm: bool = True,
+    sample_rate: int = 44100,
+) -> List[str]:
+    """Sinh danh sách bộ lọc FFmpeg từ audio_filters đã chuẩn hóa (hàm thuần để unit test)."""
+    norm = _normalize_audio_filters(filters)
+    if not norm:
+        return []
+    chain: List[str] = []
+    if include_pre_mix:
+        if norm["highpass"]:
+            chain.append("highpass=f=80")
+        denoise_flt = AUDIO_DENOISE_PRESETS.get(norm["denoise"])
+        if denoise_flt:
+            chain.append(denoise_flt)
+        if norm["voice_enhance"]:
+            chain.append("equalizer=f=3000:t=q:w=1.2:g=3.5")
+            chain.append("acompressor=threshold=-20dB:ratio=3:attack=5:release=60")
+    if include_loudnorm and norm["loudnorm"]:
+        raw_sr = int(sample_rate or 44100)
+        sr = 48000 if raw_sr > 96000 else max(8000, raw_sr)
+        # FFmpeg single-pass loudnorm internally upsamples to 192kHz; resample back cleanly within AAC bounds.
+        chain.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+        chain.append(f"aresample={sr}")
+    return chain
+
+
 def _atempo_chain(speed: float) -> List[str]:
     """
     Chuỗi atempo để giữ cao độ giọng khi đổi tốc độ.
@@ -501,7 +558,13 @@ def _build_music_filter_lines(
     duck_i = 0
     for k, m in enumerate(active):
         chain = ["aformat=sample_rates=44100:channel_layouts=stereo"]
-        chain.append(f"atrim=start=0:end={m['dur_out']:.3f}")
+        src_start = max(0.0, float(m.get("src_start", m.get("srcStart", m.get("offset", 0.0))) or 0.0))
+        dur_out = max(0.05, float(m["dur_out"]))
+        if src_start > 1e-6:
+            chain.append(f"atrim=start={src_start:.3f}:end={src_start + dur_out:.3f}")
+            chain.append("asetpts=PTS-STARTPTS")
+        else:
+            chain.append(f"atrim=start=0:end={dur_out:.3f}")
         if abs(float(m.get("volume", 1.0)) - 1.0) > 1e-6:
             chain.append(f"volume={float(m.get('volume', 1.0)):.5f}")
         fade_in = float(m.get("fade_in", 0.0) or 0.0)
@@ -549,6 +612,11 @@ def _proxy_is_fresh(proxy_path: Path, src_path: Path) -> bool:
 
 def glob_escape(s: str) -> str:
     return s.replace("[", "[[]").replace("*", "[*]").replace("?", "[?]")
+
+
+def escape_ffmpeg_filter_path(path: Path | str) -> str:
+    """Escape a filesystem path for single-quoted FFmpeg filter options (ass='...', subtitles='...')."""
+    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "'\\\\\\''")
 
 
 def _compose_bilingual_srt(orig_subs: List[Dict[str, Any]], trans_subs: List[Dict[str, Any]]) -> str:

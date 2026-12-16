@@ -244,15 +244,15 @@ class TestBatchCpuFallbackSource(unittest.TestCase):
             output = output_dir / "ChongReup_clip.mp4"
             self.assertEqual(cmds, [
                 [
-                    "ffmpeg", "-y", "-i", str(phoi), "-filter_complex", fc,
-                    "-map", "[outv]", "-map", "0:a?",
+                    "ffmpeg", "-y", "-i", str(phoi), "-i", str(v_file), "-filter_complex", fc,
+                    "-map", "[outv]", "-map", "1:a?",
                     "-c:v", "h264_nvenc", "-preset", "p4", "-b:v", "7500k",
                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                     "-shortest", str(output),
                 ],
                 [
-                    "ffmpeg", "-y", "-i", str(phoi), "-filter_complex", fc,
-                    "-map", "[outv]", "-map", "0:a?",
+                    "ffmpeg", "-y", "-i", str(phoi), "-i", str(v_file), "-filter_complex", fc,
+                    "-map", "[outv]", "-map", "1:a?",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
                     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
                     "-shortest", str(output),

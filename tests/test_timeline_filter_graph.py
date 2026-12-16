@@ -51,12 +51,12 @@ def test_speed_two_halves_duration_and_uses_setpts():
     assert chain.index("setpts") < chain.index("format=yuv420p")
 
 
-def test_speed_keep_pitch_uses_atempo_and_no_pitch_uses_asetpts():
+def test_speed_keep_pitch_uses_atempo_and_no_pitch_uses_asetrate():
     g = _build_timeline_filter_graph([_clip(0, 10, speed=2, keepPitch=True)], has_audio=True)
     assert "atempo=2.00000" in _joined(g)
     g2 = _build_timeline_filter_graph([_clip(0, 10, speed=2, keepPitch=False)], has_audio=True)
     j2 = _joined(g2)
-    assert "asetpts=(PTS-STARTPTS)/2.00000" in j2
+    assert "aresample=44100,asetrate=88200,aresample=44100,asetpts=PTS-STARTPTS" in j2
     assert "atempo" not in j2
 
 
