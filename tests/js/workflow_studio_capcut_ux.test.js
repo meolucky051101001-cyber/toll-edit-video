@@ -425,7 +425,7 @@ test("DOM tối giản chuẩn CapCut: bỏ Kịch Bản, bỏ link lặp, gộp
   assert.ok(!htmlSource.includes("timeline-toolbar-row1"), "Đã bỏ thanh công cụ 2 tầng rườm rà");
   assert.ok(!htmlSource.includes("timeline-toolbar-row2"), "Đã bỏ thanh công cụ tầng 2 trùng lặp");
   assert.ok(htmlSource.includes("timeline-capcut-toolbar"), "Có thanh công cụ CapCut 1 hàng gọn gàng");
-  assert.ok(htmlSource.includes("/static/js/timeline.js?v=9"), "Cache-buster timeline.js?v=9 được nạp");
+  assert.ok(htmlSource.includes("/static/js/timeline.js?v=12"), "Cache-buster timeline.js?v=12 được nạp");
   assert.ok(/\.timeline-tracks\s*\{[^}]*overflow-y:\s*auto\s*!important/s.test(htmlSource), "Khu vực tracks cho phép cuộn dọc để không bao giờ che mất Chữ & Logo / Nhạc & SFX");
   assert.ok(htmlSource.includes('id="subBgOpacitySlider" min="0"'), "Thanh kéo độ đậm nền cho phép kéo về 0% (trong suốt)");
 });

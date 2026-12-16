@@ -27,7 +27,8 @@
       const bounds = clipBoundsOf(clip);
       const source = Math.max(bounds.start, Math.min(bounds.end, finiteOr(sourceT, bounds.start)));
       const at = Math.max(0, finiteOr(clip && clip.at, 0));
-      return at + clipFreezeOf(clip) + (source - bounds.start) / clipSpeedOf(clip);
+      const offsetSrc = (clip && clip.reverse) ? (bounds.end - source) : (source - bounds.start);
+      return at + clipFreezeOf(clip) + offsetSrc / clipSpeedOf(clip);
     }
 
     function timelineToSourceT(clip, tlT) {
@@ -35,11 +36,13 @@
       const at = Math.max(0, finiteOr(clip && clip.at, 0));
       const freeze = clipFreezeOf(clip);
       const local = Math.max(0, Math.min(clipDurOf(clip), finiteOr(tlT, at) - at));
-      // During the freeze frame, source time stays at the first frame. The old
-      // implementation accidentally advanced source time through the freeze.
+      // During the freeze frame, source time stays at the first played frame.
+      // Reversed clips start at bounds.end and advance backwards to bounds.start.
       const playableLocal = Math.max(0, local - freeze);
-      const playableDuration = Math.max(0, bounds.end - bounds.start) / clipSpeedOf(clip);
-      return bounds.start + Math.min(playableDuration, playableLocal) * clipSpeedOf(clip);
+      const speed = clipSpeedOf(clip);
+      const playableDuration = Math.max(0, bounds.end - bounds.start) / speed;
+      const offsetSrc = Math.min(playableDuration, playableLocal) * speed;
+      return (clip && clip.reverse) ? (bounds.end - offsetSrc) : (bounds.start + offsetSrc);
     }
 
     // Map một giây NGUỒN sang trục timeline đã ghép (qua clip chứa nó); dùng cho track phụ đề (P2)

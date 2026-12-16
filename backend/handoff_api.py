@@ -36,6 +36,17 @@ _QUEUE_WORKER: Optional[threading.Thread] = None
 _MAX_PENDING = 64
 _HANDOFF_STEM = re.compile(r"subextract_[0-9a-f]{32}")
 _ACTIVE = {"queued", "running", "cancelling"}
+
+
+def is_stem_active(stem: str) -> bool:
+    """Kiểm tra stem SubExtract hiện có đang được hàng đợi/worker handoff xử lý không."""
+    if not stem:
+        return False
+    with _JOBS_LOCK:
+        for job in _HANDOFF_JOBS.values():
+            if str(job.get("stem") or "") == stem and str(job.get("status") or "") in _ACTIVE:
+                return True
+    return False
 _MAX_CUES = 4000
 _DEFAULT_DUCK_DB = -14.0
 _DEFAULT_DUB_DB = 1.0
@@ -470,6 +481,7 @@ def _import_job(payload: Dict[str, Any]) -> Dict[str, Any]:
         "cue_count": len(cues),
         "translated_count": meta["counts"]["translated"],
         "studio_page": "/quy-trinh",
+        "studio_url": f"/quy-trinh?stem={stem}",
     }
 
 
@@ -862,6 +874,7 @@ def _execute_render_inner(job_id: str, stem: str, payload: Dict[str, Any]) -> Di
     voice_source, voice_param, voice_label = _resolve_voice(payload)
     failed_indices: List[int] = []
     dubbing: List[Dict[str, Any]] = []
+    voiced_tts: List[Any] = []
     if voiced:
         voiced_tts = [s for s in voiced if not _contains_cjk_text(getattr(s, "content", ""))]
         if not voiced_tts:
@@ -976,7 +989,7 @@ def _execute_render_inner(job_id: str, stem: str, payload: Dict[str, Any]) -> Di
         "finished_at": _now_iso(), "job_id": job_id, "delivered": str(delivered),
         "output_name": delivered.name,
         "final_video": str(final_video), "voice": voice_label,
-        "cues": len(segments), "voiced": len(voiced), "failed_cues": failed_indices,
+        "cues": len(segments), "voiced": len(voiced_tts), "failed_cues": failed_indices,
         "audio_filter_mode": effective_filter_mode,
         "separation_applied": separation_applied,
         "bgm_volume_db": round(duck_db, 2),
@@ -997,8 +1010,9 @@ def _execute_render_inner(job_id: str, stem: str, payload: Dict[str, Any]) -> Di
         "mixed_audio": str(mixed),
         "voice": voice_label,
         "cue_count": len(segments),
-        "voiced_count": len(voiced),
+        "voiced_count": len(voiced_tts),
         "failed_cues": failed_indices,
+        "studio_url": f"/quy-trinh?stem={stem}",
         "audio_filter_mode": effective_filter_mode,
         "separation_applied": separation_applied,
         "bgm_volume_db": round(duck_db, 2),

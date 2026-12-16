@@ -9637,8 +9637,8 @@ let inputUploading=false;
       }
 
       function probe() {
-        return fetch(SX_HEALTH + '?t=' + Date.now(), { mode: 'no-cors', cache: 'no-store' })
-          .then(function () { return true; })
+        return fetch(SX_HEALTH + '?t=' + Date.now(), { mode: 'cors', cache: 'no-store' })
+          .then(function (res) { return Boolean(res && res.ok); })
           .catch(function () { return false; });
       }
 

@@ -769,8 +769,148 @@ class RenderPipelineTests(unittest.TestCase):
         self.assertTrue(mix_calls[1][0].name == "bgm_muted.wav")
         self.assertEqual(mix_calls[1][1], -60.0)
         self.assertTrue(res["separation_applied"])
+        self.assertEqual(res["voiced_count"], 1)
+        self.assertEqual(res["studio_url"], f"/quy-trinh?stem={job_stem}")
         self.assertTrue(res["output_name"].startswith("Dubbed_tutorial_video_"))
         self.assertTrue(Path(mute_res["delivered"]).is_file())
+
+
+class WorkflowStudioHandoffTests(unittest.TestCase):
+    def test_studio_discovers_streams_builds_ass_and_blocks_active_handoff(self):
+        import workflow_api as wf
+
+        with tempfile.TemporaryDirectory(prefix="wf-sx-studio-") as tmp_dir:
+            tmp_root = Path(tmp_dir).resolve()
+            ws = tmp_root / "workspace"
+            inp = tmp_root / "input"
+            out = tmp_root / "output"
+            dl = tmp_root / "downloads"
+            sx_root = tmp_root / "subextract_jobs"
+            outside = tmp_root / "outside_secret.mp4"
+            for d in (ws, inp, out, dl, sx_root):
+                d.mkdir(parents=True, exist_ok=True)
+            outside.write_bytes(b"\x00" * 2048)
+
+            stem_ptr = "subextract_" + ("a1" * 16)
+            stem_link = "subextract_" + ("b2" * 16)
+            job_ptr = ws / stem_ptr
+            job_link = ws / stem_link
+            job_ptr.mkdir(parents=True, exist_ok=True)
+            job_link.mkdir(parents=True, exist_ok=True)
+
+            ptr_video = sx_root / "job_ptr" / "source.mp4"
+            ptr_video.parent.mkdir(parents=True, exist_ok=True)
+            ptr_video.write_bytes(b"\x00" * 2048)
+            link_video = job_link / f"{stem_link}.mp4"
+            link_video.write_bytes(b"\x00" * 2048)
+
+            cues = [
+                {
+                    "index": 1,
+                    "start": 0.2,
+                    "end": 1.6,
+                    "text": "你好",
+                    "trans": "Xin chào gốc",
+                    "box": [0.15, 0.78, 0.85, 0.90],
+                }
+            ]
+            (job_ptr / "handoff.json").write_text(
+                json.dumps(
+                    {
+                        "source_filename": "demo_clip.mp4",
+                        "video": str(ptr_video),
+                        "video_original": str(ptr_video),
+                        "width": 1080,
+                        "height": 1920,
+                        "main_y_pct": 0.84,
+                        "cues": cues,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (job_ptr / "original.srt").write_text(
+                "1\n00:00:00,200 --> 00:00:01,600\n你好\n",
+                encoding="utf-8",
+            )
+            (job_ptr / "translated.srt").write_text(
+                "1\n00:00:00,200 --> 00:00:01,600\nXin chào đã sửa\n",
+                encoding="utf-8",
+            )
+
+            delivered_name = f"Dubbed_demo_clip_{stem_ptr[len('subextract_'):][:8]}.mp4"
+            delivered_path = out / delivered_name
+            delivered_path.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16384)
+            (job_ptr / "handoff_result.json").write_text(
+                json.dumps({"output_name": delivered_name, "delivered": str(delivered_path)}),
+                encoding="utf-8",
+            )
+
+            (job_link / "handoff.json").write_text(
+                json.dumps(
+                    {
+                        "source_filename": "linked_clip.mp4",
+                        "video": str(link_video),
+                        "width": 1080,
+                        "height": 1920,
+                        "main_y_pct": 0.84,
+                        "cues": cues,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            with patch.object(wf, "WORKSPACE", ws), patch.object(wf, "INPUT_DIR", inp), patch.object(
+                wf, "OUTPUT_DIR", out
+            ), patch.object(wf, "DOWNLOADS_DIR", dl), patch.object(
+                wf, "_delivered_output_dirs", return_value=[out]
+            ), patch.dict(
+                os.environ, {"SUBEXTRACT_JOBS_DIR": str(sx_root)}
+            ):
+                self.assertTrue(wf.is_safe_stream_path(ptr_video))
+                self.assertFalse(wf.is_safe_stream_path(outside))
+
+                items = {v["stem"]: v for v in wf._collect_workflow_videos()}
+                self.assertIn(stem_ptr, items)
+                self.assertIn(stem_link, items)
+                self.assertEqual(items[stem_ptr]["source"], "subextract")
+                self.assertEqual(items[stem_ptr]["filename"], "demo_clip.mp4")
+                self.assertTrue(items[stem_ptr]["is_subextract"])
+
+                self.assertEqual(wf._find_raw_video_for_stem(stem_ptr, job_dir=job_ptr), ptr_video)
+                self.assertEqual(wf._find_video_for_stem(stem_ptr, video_version="raw"), ptr_video)
+                self.assertEqual(wf._find_delivered_dubbed_video(stem_ptr, defer=True), delivered_path)
+
+                (job_ptr / "handoff_result.json").unlink()
+                self.assertEqual(wf._find_delivered_dubbed_video(stem_ptr, defer=True), delivered_path)
+
+                blur_ass = wf.build_custom_ass_file(
+                    job_ptr,
+                    {"sub_cover_style": "localized_blur", "sub_blur_radius": 18},
+                    tw=1080,
+                    th=1920,
+                )
+                self.assertIsNotNone(blur_ass)
+                self.assertTrue((job_ptr / "blur_source.ass").is_file())
+                self.assertIn("Xin chào đã sửa", blur_ass.read_text(encoding="utf-8"))
+
+                (job_ptr / "blur_source.ass").unlink()
+                solid_ass = wf.build_custom_ass_file(
+                    job_ptr,
+                    {"sub_cover_style": "solid_box"},
+                    tw=1080,
+                    th=1920,
+                )
+                self.assertIsNotNone(solid_ass)
+                self.assertTrue(solid_ass.is_file())
+
+                with patch.object(hf, "is_stem_active", return_value=True):
+                    with self.assertRaises(HTTPException) as ctx:
+                        wf._assert_stem_not_in_active_pipeline(stem_ptr)
+                    self.assertEqual(ctx.exception.status_code, 409)
+                with patch.object(hf, "is_stem_active", return_value=False):
+                    wf._assert_stem_not_in_active_pipeline(stem_ptr)
 
 
 class SourceSafetyTests(unittest.TestCase):

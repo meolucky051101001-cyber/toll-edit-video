@@ -747,7 +747,7 @@ def process_video(
     except Exception:
         srt_to_use = srt_path
         
-    srt_escaped = srt_to_use.replace('\\', '/').replace(':', '\\:')
+    srt_escaped = srt_to_use.replace('\\', '/').replace(':', '\\:').replace("'", "'\\\\\\''")
     
     style_str = _srt_style(font_name, font_color, font_weight)
         

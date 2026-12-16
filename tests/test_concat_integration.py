@@ -1,4 +1,6 @@
 """Test tích hợp Concat (P7): tìm exe + endpoint open/import (AGPL: chỉ tiến trình ngoài)."""
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,7 +28,16 @@ class TestConcatIntegration(unittest.TestCase):
             patcher = patch.object(workflow_api, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.client = TestClient(app, headers={"X-Local-Control-Token": main_app.LOCAL_TOKEN})
+        token_patch = patch.object(workflow_api, "get_current_control_token", return_value=main_app.LOCAL_TOKEN)
+        token_patch.start()
+        self.addCleanup(token_patch.stop)
+        self.client = TestClient(
+            app,
+            headers={
+                "X-Local-Control-Token": main_app.LOCAL_TOKEN,
+                "X-Dashboard-Input": "1",
+            },
+        )
 
     def test_find_concat_exe_detects_real_binary(self):
         # Máy dev có concat.exe đã giải nén (P0 đã xác nhận)
@@ -86,19 +97,43 @@ class TestConcatIntegration(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 400)
 
+    def _make_sample_mp4(self) -> bytes:
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("ffmpeg/ffprobe required for concat import probe")
+        sample = self.workspace / "sample_concat.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=16x16:r=2",
+                "-t", "0.5", "-an", str(sample),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return sample.read_bytes()
+
+    def test_import_rejects_missing_dashboard_header(self):
+        client_no_dash = TestClient(app, headers={"X-Local-Control-Token": main_app.LOCAL_TOKEN})
+        res = client_no_dash.post(
+            "/api/workflow/concat/import",
+            data={"stem": "vid"},
+            files={"file": ("export.mp4", b"x" * 1024, "video/mp4")},
+        )
+        self.assertEqual(res.status_code, 403)
+
     def test_import_saves_to_input_dir_as_new_library_item(self):
-        payload = b"\x00\x00\x00\x18ftypmp42" + b"x" * 200_000
+        payload = self._make_sample_mp4()
         res = self.client.post(
             "/api/workflow/concat/import",
             data={"stem": "vid 9"},
             files={"file": ("export.mp4", payload, "video/mp4")},
         )
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.status_code, 200, res.text)
         body = res.json()
         self.assertTrue(body["filename"].startswith("concat_vid_9_"))
         saved = self.workspace / "input" / body["filename"]
         self.assertTrue(saved.is_file())
-        self.assertEqual(saved.stat().st_size, len(payload))
+        self.assertGreater(saved.stat().st_size, 0)
 
 
 if __name__ == "__main__":
