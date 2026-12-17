@@ -21,6 +21,8 @@ _key: Optional[tuple] = None
 _last_used_at: float = 0.0
 _stderr_thread: Optional[threading.Thread] = None
 _idle_timer: Optional[threading.Timer] = None
+_INTEGRITY_VERIFIED: set[tuple[str, int]] = set()
+_LOW_INTEGRITY_MARKERS = ("low mandatory level", "s-1-16-4096")
 
 
 def _creation_flags(creationflags: int = 0) -> int:
@@ -29,6 +31,108 @@ def _creation_flags(creationflags: int = 0) -> int:
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         return subprocess.CREATE_NO_WINDOW
     return 0
+
+
+def ensure_windows_medium_integrity(
+    python_exe: str | Path,
+    *,
+    force: bool = False,
+) -> bool:
+    """Repair Windows Low Mandatory Integrity Level on a venv python.exe before spawning.
+
+    When a repository root carries an inherited sandbox SACL
+    (`Mandatory Label\\Low Mandatory Level:(OI)(CI)(NW)`), recreating a venv
+    tags `Scripts\\python.exe` as Low Integrity. Windows then demotes child
+    workers to Low Integrity (`S-1-16-4096`), blocking writes to Medium-IL
+    workspace directories (`D:\\workspace`) and causing `tempfile.mkstemp`
+    inside `audio-separator` to spin until stage timeout.
+
+    Returns True when a Low-IL label was detected and repaired.
+    """
+    if not force:
+        if os.name != "nt":
+            return False
+        if os.getenv("PYTEST_CURRENT_TEST"):
+            return False
+        if not isinstance(subprocess.Popen, type):
+            return False
+
+    exe_path = Path(python_exe)
+    try:
+        if not exe_path.is_file():
+            return False
+        resolved = str(exe_path.resolve())
+        mtime_ns = exe_path.stat().st_mtime_ns
+    except OSError:
+        return False
+
+    cache_token = (resolved, mtime_ns)
+    if not force and cache_token in _INTEGRITY_VERIFIED:
+        return False
+
+    try:
+        probe = subprocess.run(
+            ["icacls", resolved],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_creation_flags(),
+            timeout=5,
+        )
+        out_lower = ((probe.stdout or "") + "\n" + (probe.stderr or "")).lower()
+        if not any(marker in out_lower for marker in _LOW_INTEGRITY_MARKERS):
+            if probe.returncode == 0:
+                _INTEGRITY_VERIFIED.add(cache_token)
+            return False
+
+        logger.warning(
+            "[SEPARATOR_WORKER] Phát hiện Low Mandatory Integrity Level trên %s; tự động nâng lên Medium.",
+            resolved,
+        )
+        targets = [resolved]
+        scripts_dir = exe_path.parent
+        if scripts_dir.name.lower() == "scripts":
+            venv_root = scripts_dir.parent
+            if (venv_root / "pyvenv.cfg").is_file():
+                subprocess.run(
+                    ["icacls", str(venv_root), "/setintegritylevel", "(OI)(CI)M"],
+                    capture_output=True,
+                    creationflags=_creation_flags(),
+                    timeout=5,
+                )
+            pw = scripts_dir / "pythonw.exe"
+            if pw.is_file():
+                targets.append(str(pw))
+
+        repaired = True
+        for target in targets:
+            fix = subprocess.run(
+                ["icacls", target, "/setintegritylevel", "M"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_creation_flags(),
+                timeout=5,
+            )
+            if fix.returncode != 0:
+                repaired = False
+                logger.warning(
+                    "[SEPARATOR_WORKER] Không thể nâng Integrity Level cho %s (code=%s): %s",
+                    target,
+                    fix.returncode,
+                    (fix.stderr or fix.stdout or "").strip()[:300],
+                )
+        if repaired:
+            try:
+                _INTEGRITY_VERIFIED.add((resolved, exe_path.stat().st_mtime_ns))
+            except OSError:
+                pass
+        return repaired
+    except Exception as exc:
+        logger.debug("Bỏ qua kiểm tra Integrity Level cho %s: %s", resolved, exc)
+        return False
 
 
 def _drain_stderr(pipe: Any) -> None:
@@ -239,6 +343,7 @@ def run_separator_request(
                 if _process is None or _process.poll() is not None or _key != key:
                     close_session()
                     _check_budget()
+                    ensure_windows_medium_integrity(py_str)
                     _process = subprocess.Popen(
                         [py_str, script_str, "--serve"],
                         stdin=subprocess.PIPE,

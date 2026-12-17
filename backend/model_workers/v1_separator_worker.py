@@ -14,6 +14,7 @@ import gc
 import json
 import time
 import math
+import uuid
 import logging
 import argparse
 from pathlib import Path
@@ -30,6 +31,58 @@ if sys.platform == "win32":
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - [%(levelname)s] %(message)s")
 logger = logging.getLogger("v1_separator_worker")
+
+
+def _ensure_usable_tempdir() -> None:
+    import tempfile
+    try:
+        tempfile.gettempdir()
+        return
+    except OSError:
+        pass
+    fallback = Path(__file__).resolve().parents[2] / "temp_dir"
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+        os.environ["TEMP"] = str(fallback)
+        os.environ["TMP"] = str(fallback)
+        tempfile.tempdir = str(fallback)
+    except OSError:
+        pass
+
+
+_ensure_usable_tempdir()
+
+
+def _verify_output_dir_writable(output_dir: str) -> Optional[str]:
+    """Fail immediately via direct os.open if output_dir is not writable.
+
+    Python's `tempfile.mkstemp()` spins `TMP_MAX` (2,147,483,647) times on
+    Windows when `os.open` raises `PermissionError` (e.g. under Low Mandatory
+    Integrity Level) while `os.access(dir, os.W_OK)` returns True. Probing
+    once via `os.open` avoids a 450s+ silent CPU hang after GPU inference.
+    """
+    probe_path = os.path.join(output_dir, f".v1_sep_write_probe_{uuid.uuid4().hex}.tmp")
+    probe_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    probe_fd: Optional[int] = None
+    try:
+        probe_fd = os.open(probe_path, probe_flags, 0o600)
+        return None
+    except OSError as exc:
+        return (
+            f"Worker tách âm không có quyền ghi vào {output_dir} ({type(exc).__name__}: {exc}). "
+            "Kiểm tra Windows Mandatory Integrity Level của model_venv_separator\\Scripts\\python.exe."
+        )
+    finally:
+        if probe_fd is not None:
+            try:
+                os.close(probe_fd)
+            except OSError:
+                pass
+        try:
+            if os.path.exists(probe_path):
+                os.unlink(probe_path)
+        except OSError:
+            pass
 
 
 def get_audio_info(audio_path: str) -> Dict[str, Any]:
@@ -281,6 +334,11 @@ def _execute_separation_request(
 
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(model_dir, exist_ok=True)
+
+    write_err = _verify_output_dir_writable(output_dir)
+    if write_err is not None:
+        logger.error(write_err)
+        return {"success": False, "error": write_err, "retryable": False}, 14, cached_state
 
     # 1. GPU Enforcement Check (Section 2: Không tự chuyển sang CPU khi CUDA thiếu hoặc hết VRAM)
     try:

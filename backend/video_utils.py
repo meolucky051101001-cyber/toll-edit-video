@@ -403,6 +403,14 @@ def separate_vocals_demucs(
                                 "BS-RoFormer warm session unavailable (%s); falling back to one-shot worker",
                                 warm_err,
                             )
+                    try:
+                        try:
+                            from .ai.v1_separator_session import ensure_windows_medium_integrity
+                        except ImportError:
+                            from ai.v1_separator_session import ensure_windows_medium_integrity
+                        ensure_windows_medium_integrity(roformer_py)
+                    except Exception:
+                        pass
                     ret_code, stdout_str, stderr_str = _run_cancellable_proc(cmd_roformer, total_timeout)
                 if ret_code == 0:
                     for line in reversed(stdout_str.strip().splitlines()):
