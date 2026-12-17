@@ -3,6 +3,7 @@
 ## Runtime (từ 2026-11-22)
 - `backend\venv` và `backend\model_venv` dùng Python 3.12.10 standalone tại `%LOCALAPPDATA%\Programs\Python\Python312` (không còn dùng Python trong cache Codex). `backend\model_venv_separator` và `backend\venv_py310` dùng Python 3.10. `%LOCALAPPDATA%\py.ini` giữ `py` mặc định là 3.10.
 - Backup `.env`/`pyvenv.cfg` trước khi đổi: `D:\workspace\_env_backups_20261122\`.
+- Nếu thư mục repo gắn `Mandatory Label\Low Mandatory Level:(OI)(CI)(NW)` cho sandbox, khi tạo/cài mới venv dưới `backend\` phải đặt lại `icacls <venv> /setintegritylevel "(OI)(CI)M"` và `/T` trên `Scripts\` (nếu không `python.exe` bị hạ xuống Low IL → chặn ghi `D:\workspace` và treo vòng lặp `tempfile.mkstemp` tới 450s; `v1_separator_session` đã có bước tự phát hiện & sửa trước khi spawn).
 
 ## Dịch vụ (Scheduled Tasks)
 - `AutoDubV1-telegram`, `AutoDubV1-scriptbot`, `AutoDubV1-dashboard` (supervisor `background_service.py`), `AutoDub-control` (8090), `AutoDubV1-ops-watchdog`, `AutoDubV1-telebot-downloader`, `AutoDubV1-cloud-node` (8089, thuộc phạm vi Cloud — không restart khi làm việc local).
